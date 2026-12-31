@@ -1,0 +1,140 @@
+/// Unified `ShapefileBundle` combining `.shp`, optional `.shx`, and `.dbf` buffers
+/// into synchronized `(Shape, DbfRecord)` feature access with count validation.
+namespace shapefile_dbf
+
+/// Single GIS feature pairing an ESRI geometry with its corresponding dBASE attribute record.
+@derive(Eq, Show)
+pub struct Feature {
+    pub record_number: i32
+    pub shape: Shape
+    pub record: DbfRecord
+}
+
+/// Validated metadata handle over a shapefile bundle (`.shp` + optional `.shx` + `.dbf`).
+pub struct ShapefileBundle {
+    priv shp_header: ShpHeader
+    priv has_shx: bool
+    priv dbf: DbfReader
+    priv limits: Limits
+}
+
+/// Open and cross-validate `.shp`, optional `.shx`, and `.dbf` buffers.
+///
+/// When `.shx` is provided, verifies that `shx.len() == dbf.record_count()`.
+pub fn ShapefileBundle.open(
+    shp_data: [u8],
+    shx_data: Option<[u8]>,
+    dbf_data: [u8],
+) -> ShapefileBundle fails { ShapefileError } {
+    ShapefileBundle.open_with_limits(shp_data, shx_data, dbf_data, Limits.default())?
+}
+
+/// Open and cross-validate a shapefile bundle with explicit anti-DoS limits.
+pub fn ShapefileBundle.open_with_limits(
+    shp_data: [u8],
+    shx_data: Option<[u8]>,
+    dbf_data: [u8],
+    limits: Limits,
+) -> ShapefileBundle fails { ShapefileError } {
+    let shp_header: ShpHeader = parse_shp_header(shp_data)?
+    let dbf: DbfReader = DbfReader.parse_with_limits(dbf_data, limits)?
+    let has_shx: bool = false
+    if shx_data is .Some(shx_bytes) {
+        let idx: ShxIndex = ShxIndex.parse(shx_bytes)?
+        if idx.len() != dbf.record_count() {
+            fail .RecordCountMismatch { shapes: idx.len(), records: dbf.record_count() }
+        }
+        has_shx = true
+    }
+    ShapefileBundle {
+        shp_header,
+        has_shx,
+        dbf,
+        limits,
+    }
+}
+
+/// Return the parsed `.shp` main header.
+@inline(always)
+pub fn ShapefileBundle.shp_header(b: ShapefileBundle) -> ShpHeader {
+    ShpHeader {
+        file_length_words: b.shp_header.file_length_words,
+        version: b.shp_header.version,
+        shape_type: b.shp_header.shape_type,
+        bbox: b.shp_header.bbox,
+    }
+}
+
+/// Return the parsed `.dbf` main header.
+@inline(always)
+pub fn ShapefileBundle.dbf_header(b: ShapefileBundle) -> DbfHeader { b.dbf.header() }
+
+/// Return the `.dbf` column descriptors.
+@inline(always)
+pub fn ShapefileBundle.dbf_fields(b: ShapefileBundle) -> [DbfFieldDesc] { b.dbf.fields() }
+
+/// Return the number of records declared by the `.dbf` table.
+@inline(always)
+pub fn ShapefileBundle.record_count(b: ShapefileBundle) -> u64 { b.dbf.record_count() }
+
+/// True iff this bundle was opened with a validated `.shx` index.
+@inline(always)
+pub fn ShapefileBundle.has_shx(b: ShapefileBundle) -> bool { b.has_shx }
+
+/// Read all `(Shape, DbfRecord)` features sequentially, verifying exact count parity between `.shp` and `.dbf`.
+pub fn ShapefileBundle.read_all(
+    b: ShapefileBundle,
+    shp_data: [u8],
+    dbf_data: [u8],
+    include_deleted: bool,
+) -> Vec<Feature> fails { ShapefileError } {
+    let sr: ShpReader = ShpReader.with_limits(shp_data, b.limits)?
+    let dbf_count: u64 = b.dbf.record_count()
+    let out: Vec<Feature> = Vec.with_capacity<Feature>(dbf_count)
+    let idx: u64 = 0u64
+    loop {
+        match sr.next_shape_with_header()? {
+            .Some((rh, shape)) => {
+                if idx >= dbf_count {
+                    fail .RecordCountMismatch { shapes: idx + 1u64, records: dbf_count }
+                }
+                if include_deleted || !b.dbf.is_deleted(dbf_data, idx)? {
+                    let record: DbfRecord = b.dbf.record_at(dbf_data, idx)?
+                    out.push(Feature {
+                        record_number: rh.record_number,
+                        shape,
+                        record,
+                    })
+                }
+                idx += 1u64
+            },
+            .None => break,
+        }
+    }
+    if idx != dbf_count {
+        fail .RecordCountMismatch { shapes: idx, records: dbf_count }
+    }
+    out
+}
+
+/// O(1) random access to the `index`-th `Feature` using `.shp` + `.shx` + `.dbf`.
+pub fn ShapefileBundle.read_at(
+    b: ShapefileBundle,
+    shp_data: [u8],
+    shx_data: [u8],
+    dbf_data: [u8],
+    index: u64,
+) -> Feature fails { ShapefileError } {
+    let shx: ShxIndex = ShxIndex.parse(shx_data)?
+    if shx.len() != b.dbf.record_count() {
+        fail .RecordCountMismatch { shapes: shx.len(), records: b.dbf.record_count() }
+    }
+    let rec_ref: ShpRecordRef = shx.read_record_ref_at(shp_data, index, b.limits)?
+    let shape: Shape = rec_ref.to_shape(shp_data)?
+    let record: DbfRecord = b.dbf.record_at(dbf_data, index)?
+    Feature {
+        record_number: rec_ref.record_number,
+        shape,
+        record,
+    }
+}

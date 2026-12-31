@@ -1,0 +1,152 @@
+/// Zero-copy ESRI Shape Index (`.shx`) reader and O(1) random-access `.shp` lookup.
+///
+/// An ESRI `.shx` file consists of the same 100-byte main header as `.shp`, followed by
+/// fixed 8-byte big-endian index records `(offset_words: u32, content_length_words: u32)`.
+/// Parsing the index and looking up entries performs zero heap allocations.
+namespace shapefile_dbf
+
+/// Single 8-byte `.shx` index record pointing to one shape record inside a `.shp` file.
+@derive(Copy, Eq, Show)
+pub struct ShxEntry {
+    /// Byte offset divided by 2 (16-bit words) from the start of the `.shp` file to the record header.
+    pub offset_words: u32
+    /// Record content length in 16-bit words (excluding the 8-byte `.shp` record header).
+    pub content_length_words: u32
+}
+
+/// Byte offset from the start of the `.shp` file to the record header.
+@inline(always)
+pub fn ShxEntry.byte_offset(e: ShxEntry) -> u64 {
+    e.offset_words.to_u64() * 2u64
+}
+
+/// Record content length in bytes (`content_length_words * 2`).
+@inline(always)
+pub fn ShxEntry.content_byte_len(e: ShxEntry) -> u64 {
+    e.content_length_words.to_u64() * 2u64
+}
+
+/// Zero-copy, compact (`<= 32` bytes) `@derive(Copy)` `.shx` spatial index over `[u8]`.
+@derive(Copy)
+pub struct ShxIndex {
+    priv data: [u8]
+    priv record_count: u64
+    priv shape_type: ShapeType
+}
+
+/// Parse and validate a `.shx` buffer with zero heap allocations.
+pub fn ShxIndex.parse(data: [u8]) -> ShxIndex fails { ShapefileError } {
+    let hdr: ShpHeader = parse_shp_header(data)?
+    let total_bytes: u64 = hdr.byte_len()
+    if total_bytes < SHP_HEADER_SIZE || total_bytes > data.len() {
+        fail .InvalidShxHeader
+    }
+    let body_bytes: u64 = total_bytes - SHP_HEADER_SIZE
+    if (body_bytes % SHX_RECORD_SIZE) != 0u64 {
+        fail .InvalidShxHeader
+    }
+    ShxIndex {
+        data,
+        record_count: body_bytes / SHX_RECORD_SIZE,
+        shape_type: hdr.shape_type,
+    }
+}
+
+/// Return the parsed 100-byte `.shx` main header (zero heap allocations).
+pub fn ShxIndex.header(idx: ShxIndex) -> ShpHeader {
+    let words: i32 = ((SHP_HEADER_SIZE + idx.record_count * SHX_RECORD_SIZE) / 2u64).to_i32()
+    ShpHeader {
+        file_length_words: words,
+        version: SHP_VERSION,
+        shape_type: idx.shape_type,
+        bbox: BBox {
+            xmin: std.f64.from_bits(std.bytes.load_u64_le(idx.data, 36u64)),
+            ymin: std.f64.from_bits(std.bytes.load_u64_le(idx.data, 44u64)),
+            xmax: std.f64.from_bits(std.bytes.load_u64_le(idx.data, 52u64)),
+            ymax: std.f64.from_bits(std.bytes.load_u64_le(idx.data, 60u64)),
+            zmin: std.f64.from_bits(std.bytes.load_u64_le(idx.data, 68u64)),
+            zmax: std.f64.from_bits(std.bytes.load_u64_le(idx.data, 76u64)),
+            mmin: std.f64.from_bits(std.bytes.load_u64_le(idx.data, 84u64)),
+            mmax: std.f64.from_bits(std.bytes.load_u64_le(idx.data, 92u64)),
+        },
+    }
+}
+
+/// Return the `.shx` declared `ShapeType`.
+@inline(always)
+pub fn ShxIndex.shape_type(idx: ShxIndex) -> ShapeType { idx.shape_type }
+
+/// Return the total number of indexed shape records.
+@inline(always)
+pub fn ShxIndex.len(idx: ShxIndex) -> u64 { idx.record_count }
+
+/// True iff the index contains zero records.
+@inline(always)
+pub fn ShxIndex.is_empty(idx: ShxIndex) -> bool { idx.record_count == 0u64 }
+
+/// O(1) zero-allocation lookup of the `record_idx`-th (0-based) `ShxEntry`.
+@inline(always)
+pub fn ShxIndex.entry(idx: ShxIndex, record_idx: u64) -> ShxEntry fails { ShapefileError } {
+    if record_idx >= idx.record_count {
+        fail .IndexOutOfBounds { index: record_idx, count: idx.record_count }
+    }
+    let off: u64 = SHP_HEADER_SIZE + record_idx * SHX_RECORD_SIZE
+    let offset_i: i32 = std.bytes.load_i32_be(idx.data, off)
+    let len_i: i32 = std.bytes.load_i32_be(idx.data, off + 4u64)
+    if offset_i < SHP_HEADER_WORDS || len_i < 2i32 {
+        fail .InvalidRecordSize
+    }
+    ShxEntry {
+        offset_words: offset_i.to_u32(),
+        content_length_words: len_i.to_u32(),
+    }
+}
+
+/// Materialize all index entries into a `Vec<ShxEntry>`.
+pub fn ShxIndex.entries(idx: ShxIndex) -> Vec<ShxEntry> fails { ShapefileError } {
+    let out: Vec<ShxEntry> = Vec.with_capacity<ShxEntry>(idx.record_count)
+    let i: u64 = 0u64
+    while i < idx.record_count {
+        out.push(idx.entry(i)?)
+        i += 1u64
+    }
+    out
+}
+
+/// O(1) zero-allocation random access to a validated `ShpRecordRef` using a parsed `ShxIndex`.
+pub fn ShxIndex.read_record_ref_at(
+    idx: ShxIndex,
+    shp_data: [u8],
+    record_idx: u64,
+    limits: Limits,
+) -> ShpRecordRef fails { ShapefileError } {
+    let ent: ShxEntry = idx.entry(record_idx)?
+    let rec_off: u64 = ent.byte_offset()
+    if rec_off + SHP_RECORD_HEADER_SIZE > shp_data.len() {
+        fail .UnexpectedEof { offset: rec_off, needed: SHP_RECORD_HEADER_SIZE }
+    }
+    let rec_num: i32 = std.bytes.load_i32_be(shp_data, rec_off)
+    let shp_words: i32 = std.bytes.load_i32_be(shp_data, rec_off + 4u64)
+    if shp_words < 2i32 || shp_words.to_u32() != ent.content_length_words {
+        fail .InvalidRecordSize
+    }
+    let content_start: u64 = rec_off + SHP_RECORD_HEADER_SIZE
+    let content_len: u64 = ent.content_byte_len()
+    validate_record_ref(shp_data, rec_num, content_start, content_len, limits)?
+}
+
+/// O(1) random access to the `record_idx`-th owned `Shape` using a parsed `ShxIndex`.
+pub fn ShxIndex.read_shape_at(
+    idx: ShxIndex,
+    shp_data: [u8],
+    record_idx: u64,
+) -> Shape fails { ShapefileError } {
+    let rec: ShpRecordRef = idx.read_record_ref_at(shp_data, record_idx, Limits.default())?
+    rec.to_shape(shp_data)?
+}
+
+/// One-shot O(1) random access to the `record_idx`-th `Shape` from raw `.shp` and `.shx` slices.
+pub fn read_shape_at(shp_data: [u8], shx_data: [u8], record_idx: u64) -> Shape fails { ShapefileError } {
+    let idx: ShxIndex = ShxIndex.parse(shx_data)?
+    idx.read_shape_at(shp_data, record_idx)?
+}

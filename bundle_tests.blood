@@ -1,0 +1,85 @@
+/// End-to-end tests for `ShapefileBundle` combining `.shp`, `.shx`, and `.dbf`.
+namespace shapefile_dbf
+
+test "bundle_end_to_end_sequential_and_shx_random_access" {
+    let sw: ShpWriter = ShpWriter.new(.PointZ)
+    sw.write_shape(.PointZ(PointZ.new(-46.633, -23.550, 760.0, 1.0)))?
+    sw.write_shape(.PointZ(PointZ.new(-43.172, -22.906, 11.0, 2.0)))?
+    sw.write_shape(.PointZ(PointZ.new(-47.882, -15.794, 1172.0, 3.0)))?
+    let shp_out: ShpOutput = sw.finish()
+
+    let dw: DbfWriter = DbfWriter.new()
+    dw.add_field("NAME", .Character, 16u8, 0u8)?
+    dw.add_field("ALT_M", .Integer, 4u8, 0u8)?
+    let d0: Vec<DbfValue> = [.Character("Sao Paulo"), .Integer(760i32)]
+    let d1: Vec<DbfValue> = [.Character("Rio"), .Integer(11i32)]
+    let d2: Vec<DbfValue> = [.Character("Brasilia"), .Integer(1172i32)]
+    dw.write_record(d0.view_of())?
+    dw.write_deleted_record(d1.view_of())?
+    dw.write_record(d2.view_of())?
+    let dbf_bytes: Vec<u8> = dw.finish()
+
+    let bundle: ShapefileBundle = ShapefileBundle.open(
+        shp_out.shp.view_of(),
+        .Some(shp_out.shx.view_of()),
+        dbf_bytes.view_of(),
+    )?
+    assert bundle.has_shx()
+    assert bundle.record_count() == 3u64
+    assert bundle.shp_header().shape_type == .PointZ
+    assert bundle.dbf_fields().len() == 2u64
+
+    // Active-only read skips deleted record #2 ("Rio")
+    let active: Vec<Feature> = bundle.read_all(shp_out.shp.view_of(), dbf_bytes.view_of(), false)?
+    assert active.len() == 2u64
+    assert active[0u64].record_number == 1i32
+    assert active[0u64].record.values[0u64] == .Character("Sao Paulo")
+    assert active[1u64].record_number == 3i32
+    assert active[1u64].record.values[0u64] == .Character("Brasilia")
+
+    // Full read preserves all 3
+    let all: Vec<Feature> = bundle.read_all(shp_out.shp.view_of(), dbf_bytes.view_of(), true)?
+    assert all.len() == 3u64
+    assert all[1u64].record.deleted
+
+    // O(1) random access via .shx
+    let f2: Feature = bundle.read_at(shp_out.shp.view_of(), shp_out.shx.view_of(), dbf_bytes.view_of(), 2u64)?
+    assert f2.record_number == 3i32
+    assert f2.shape == .PointZ(PointZ.new(-47.882, -15.794, 1172.0, 3.0))
+    assert f2.record.values[1u64] == .Integer(1172i32)
+}
+
+test "bundle_detects_record_count_mismatch" {
+    let sw: ShpWriter = ShpWriter.new(.Point)
+    sw.write_shape(.Point(Point.new(1.0, 2.0)))?
+    sw.write_shape(.Point(Point.new(3.0, 4.0)))?
+    let shp_out: ShpOutput = sw.finish()
+
+    let dw: DbfWriter = DbfWriter.new()
+    dw.add_field("ID", .Integer, 4u8, 0u8)?
+    let row: Vec<DbfValue> = [.Integer(1i32)]
+    dw.write_record(row.view_of())?
+    let dbf_bytes: Vec<u8> = dw.finish()
+
+    // With SHX: mismatch detected immediately at open()
+    let got_open_err: bool = try {
+        let _ = ShapefileBundle.open(shp_out.shp.view_of(), .Some(shp_out.shx.view_of()), dbf_bytes.view_of())?
+        false
+    } catch {
+        ShapefileError.RecordCountMismatch { shapes, records } => shapes == 2u64 && records == 1u64,
+        _ => ?,
+    }
+    assert got_open_err
+
+    // Without SHX: mismatch detected during read_all()
+    let b_no_shx: ShapefileBundle = ShapefileBundle.open(shp_out.shp.view_of(), .None, dbf_bytes.view_of())?
+    assert !b_no_shx.has_shx()
+    let got_read_err: bool = try {
+        let _ = b_no_shx.read_all(shp_out.shp.view_of(), dbf_bytes.view_of(), true)?
+        false
+    } catch {
+        ShapefileError.RecordCountMismatch { .. } => true,
+        _ => ?,
+    }
+    assert got_read_err
+}

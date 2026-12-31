@@ -1,0 +1,1383 @@
+/// Zero-copy ESRI Shapefile (`.shp`) streaming reader, zero-allocation record view,
+/// and simultaneous `.shp` + `.shx` binary writer.
+///
+/// Conforms byte-for-byte with the *ESRI Shapefile Technical Description* (July 1998):
+/// - 100-byte mixed-endian main header (file code `9994` BE, file length in 16-bit words BE,
+///   version `1000` LE, `ShapeType` LE, 8 × `f64` LE global bounding box)
+/// - 8-byte big-endian record headers (`record_number` 1-based, `content_length` in words)
+/// - Little-endian record payloads for all 14 official `ShapeType`s (2D / M / Z / MultiPatch)
+/// - Single-pass decoding of M/Z records directly from `[u8]` with upfront bounds & anti-DoS checks
+namespace shapefile_dbf
+
+// ---------------------------------------------------------------------------
+// Internal binary helpers
+// ---------------------------------------------------------------------------
+
+/// Maximum ESRI word-length representable without signed `i32` byte-length overflow (`2^30 - 1`).
+priv const MAX_WORD_LENGTH: i32 = 1_073_741_823i32
+
+@inline(always)
+priv fn load_f64_le(data: [u8], at: u64) -> f64 {
+    std.f64.from_bits(std.bytes.load_u64_le(data, at))
+}
+
+@inline(always)
+priv fn push_f64_le(mut buf: std.bytes.Bytes, v: f64) {
+    buf.push_u64_le(std.f64.to_bits(v))
+}
+
+@inline(always)
+priv fn put_f64_le(mut buf: std.bytes.Bytes, at: u64, v: f64) {
+    buf.put_u64_le(at, std.f64.to_bits(v))
+}
+
+@inline(always)
+priv fn load_bbox_2d(data: [u8], at: u64) -> BBox2D {
+    BBox2D {
+        xmin: load_f64_le(data, at),
+        ymin: load_f64_le(data, at + 8u64),
+        xmax: load_f64_le(data, at + 16u64),
+        ymax: load_f64_le(data, at + 24u64),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Main header parsing (zero heap allocations)
+// ---------------------------------------------------------------------------
+
+/// Parse the 100-byte ESRI `.shp` / `.shx` main header directly from `data` with zero heap allocations.
+pub fn parse_shp_header(data: [u8]) -> ShpHeader fails { ShapefileError } {
+    if data.len() < SHP_HEADER_SIZE {
+        fail .UnexpectedEof { offset: 0u64, needed: SHP_HEADER_SIZE }
+    }
+    let file_code: i32 = std.bytes.load_i32_be(data, 0u64)
+    if file_code != SHP_FILE_CODE {
+        fail .InvalidFileCode { code: file_code }
+    }
+    let file_length_words: i32 = std.bytes.load_i32_be(data, 24u64)
+    if file_length_words < SHP_HEADER_WORDS || file_length_words > MAX_WORD_LENGTH {
+        fail .InvalidRecordSize
+    }
+    let version: i32 = std.bytes.load_i32_le(data, 28u64)
+    if version != SHP_VERSION {
+        fail .InvalidVersion { version }
+    }
+    let shape_code: i32 = std.bytes.load_i32_le(data, 32u64)
+    let shape_type: ShapeType = ShapeType.from_code(shape_code)?
+    let bbox: BBox = BBox {
+        xmin: load_f64_le(data, 36u64),
+        ymin: load_f64_le(data, 44u64),
+        xmax: load_f64_le(data, 52u64),
+        ymax: load_f64_le(data, 60u64),
+        zmin: load_f64_le(data, 68u64),
+        zmax: load_f64_le(data, 76u64),
+        mmin: load_f64_le(data, 84u64),
+        mmax: load_f64_le(data, 92u64),
+    }
+    ShpHeader {
+        file_length_words,
+        version,
+        shape_type,
+        bbox,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-copy validated record view (ShpRecordRef, @derive(Copy))
+// ---------------------------------------------------------------------------
+
+/// Zero-copy, pre-validated reference to a single shape record inside a `.shp` `[u8]` buffer.
+///
+/// Compact (`<= 48` bytes) `@derive(Copy)` handle: reading and indexing coordinates via
+/// `ShpRecordRef` performs zero heap allocations.
+@derive(Copy, Eq, Show)
+pub struct ShpRecordRef {
+    pub record_number: i32
+    pub shape_type: ShapeType
+    pub has_m: bool
+    pub num_parts: u32
+    pub num_points: u32
+    pub content_start: u64
+    pub content_len: u64
+    priv xy_rel: u32
+    priv z_rel: u32
+    priv m_rel: u32
+}
+
+/// Validate a record content slice at `data[content_start..content_start + content_len]`
+/// and build a zero-copy `ShpRecordRef` without allocating on the heap.
+pub fn validate_record_ref(
+    data: [u8],
+    record_number: i32,
+    content_start: u64,
+    content_len: u64,
+    limits: Limits,
+) -> ShpRecordRef fails { ShapefileError } {
+    if content_len < 4u64 {
+        fail .InvalidRecordSize
+    }
+    if content_start + content_len > data.len() {
+        fail .UnexpectedEof { offset: content_start, needed: content_len }
+    }
+    let code: i32 = std.bytes.load_i32_le(data, content_start)
+    let st: ShapeType = ShapeType.from_code(code)?
+    let base: u64 = content_start
+    match st {
+        .NullShape => {
+            ShpRecordRef {
+                record_number,
+                shape_type: st,
+                has_m: false,
+                num_parts: 0u32,
+                num_points: 0u32,
+                content_start: base,
+                content_len,
+                xy_rel: 0u32,
+                z_rel: 0u32,
+                m_rel: 0u32,
+            }
+        },
+        .Point => {
+            if content_len < 20u64 {
+                fail .InvalidRecordSize
+            }
+            ShpRecordRef {
+                record_number,
+                shape_type: st,
+                has_m: false,
+                num_parts: 0u32,
+                num_points: 1u32,
+                content_start: base,
+                content_len,
+                xy_rel: 4u32,
+                z_rel: 0u32,
+                m_rel: 0u32,
+            }
+        },
+        .PointM => {
+            if content_len < 28u64 {
+                fail .InvalidRecordSize
+            }
+            ShpRecordRef {
+                record_number,
+                shape_type: st,
+                has_m: true,
+                num_parts: 0u32,
+                num_points: 1u32,
+                content_start: base,
+                content_len,
+                xy_rel: 4u32,
+                z_rel: 0u32,
+                m_rel: 20u32,
+            }
+        },
+        .PointZ => {
+            if content_len < 28u64 {
+                fail .InvalidRecordSize
+            }
+            let has_m: bool = content_len >= 36u64
+            ShpRecordRef {
+                record_number,
+                shape_type: st,
+                has_m,
+                num_parts: 0u32,
+                num_points: 1u32,
+                content_start: base,
+                content_len,
+                xy_rel: 4u32,
+                z_rel: 20u32,
+                m_rel: if has_m { 28u32 } else { 0u32 },
+            }
+        },
+        .MultiPoint | .MultiPointM | .MultiPointZ => {
+            if content_len < 40u64 {
+                fail .InvalidRecordSize
+            }
+            let np_i: i32 = std.bytes.load_i32_le(data, base + 36u64)
+            if np_i < 0i32 {
+                fail .InvalidRecordSize
+            }
+            let np: u64 = np_i.to_u64()
+            if np > limits.max_points_per_shape {
+                fail .AllocationLimitExceeded { requested: np, limit: limits.max_points_per_shape }
+            }
+            let xy_end_rel: u64 = 40u64 + np * 16u64
+            if xy_end_rel > content_len {
+                fail .InvalidRecordSize
+            }
+            match st {
+                .MultiPoint => {
+                    ShpRecordRef {
+                        record_number,
+                        shape_type: st,
+                        has_m: false,
+                        num_parts: 0u32,
+                        num_points: np.to_u32(),
+                        content_start: base,
+                        content_len,
+                        xy_rel: 40u32,
+                        z_rel: 0u32,
+                        m_rel: 0u32,
+                    }
+                },
+                .MultiPointM => {
+                    let m_bytes: u64 = 16u64 + np * 8u64
+                    let has_m: bool = xy_end_rel + m_bytes <= content_len
+                    ShpRecordRef {
+                        record_number,
+                        shape_type: st,
+                        has_m,
+                        num_parts: 0u32,
+                        num_points: np.to_u32(),
+                        content_start: base,
+                        content_len,
+                        xy_rel: 40u32,
+                        z_rel: 0u32,
+                        m_rel: if has_m { xy_end_rel.to_u32() } else { 0u32 },
+                    }
+                },
+                _ => {
+                    // MultiPointZ
+                    let z_bytes: u64 = 16u64 + np * 8u64
+                    let z_end_rel: u64 = xy_end_rel + z_bytes
+                    if z_end_rel > content_len {
+                        fail .InvalidRecordSize
+                    }
+                    let m_bytes: u64 = 16u64 + np * 8u64
+                    let has_m: bool = z_end_rel + m_bytes <= content_len
+                    ShpRecordRef {
+                        record_number,
+                        shape_type: st,
+                        has_m,
+                        num_parts: 0u32,
+                        num_points: np.to_u32(),
+                        content_start: base,
+                        content_len,
+                        xy_rel: 40u32,
+                        z_rel: xy_end_rel.to_u32(),
+                        m_rel: if has_m { z_end_rel.to_u32() } else { 0u32 },
+                    }
+                },
+            }
+        },
+        _ => {
+            // Multi-part: PolyLine/M/Z, Polygon/M/Z, MultiPatch
+            if content_len < 44u64 {
+                fail .InvalidRecordSize
+            }
+            let nparts_i: i32 = std.bytes.load_i32_le(data, base + 36u64)
+            let npts_i: i32 = std.bytes.load_i32_le(data, base + 40u64)
+            if nparts_i < 0i32 || npts_i < 0i32 {
+                fail .InvalidRecordSize
+            }
+            let nparts: u64 = nparts_i.to_u64()
+            let npts: u64 = npts_i.to_u64()
+            if nparts > limits.max_parts_per_shape {
+                fail .AllocationLimitExceeded { requested: nparts, limit: limits.max_parts_per_shape }
+            }
+            if npts > limits.max_points_per_shape {
+                fail .AllocationLimitExceeded { requested: npts, limit: limits.max_points_per_shape }
+            }
+            let is_mp: bool = st == .MultiPatch
+            let parts_off: u64 = base + 44u64
+            let ptypes_rel: u64 = 44u64 + nparts * 4u64
+            let xy_rel: u64 = if is_mp { ptypes_rel + nparts * 4u64 } else { ptypes_rel }
+            let xy_end_rel: u64 = xy_rel + npts * 16u64
+            if xy_end_rel > content_len {
+                fail .InvalidRecordSize
+            }
+            // Validate monotonic part indices within 0..=npts
+            let prev: i32 = 0i32
+            let k: u64 = 0u64
+            while k < nparts {
+                let p_idx: i32 = std.bytes.load_i32_le(data, parts_off + k * 4u64)
+                if p_idx < 0i32 || p_idx > npts_i || (k > 0u64 && p_idx < prev) {
+                    fail .InvalidPartIndex
+                }
+                prev = p_idx
+                k += 1u64
+            }
+            // Validate MultiPatch part types (0..=5)
+            if is_mp {
+                let ptypes_off: u64 = base + ptypes_rel
+                let j: u64 = 0u64
+                while j < nparts {
+                    let pt_code: i32 = std.bytes.load_i32_le(data, ptypes_off + j * 4u64)
+                    let _ = PatchType.from_code(pt_code)?
+                    j += 1u64
+                }
+            }
+            let has_z: bool = st.has_z()
+            let supports_m: bool = st.has_m()
+            let z_rel: u32 = 0u32
+            let after_z_rel: u64 = xy_end_rel
+            if has_z {
+                let z_bytes: u64 = 16u64 + npts * 8u64
+                if xy_end_rel + z_bytes > content_len {
+                    fail .InvalidRecordSize
+                }
+                z_rel = xy_end_rel.to_u32()
+                after_z_rel = xy_end_rel + z_bytes
+            }
+            let has_m: bool = false
+            let m_rel: u32 = 0u32
+            if supports_m {
+                let m_bytes: u64 = 16u64 + npts * 8u64
+                if after_z_rel + m_bytes <= content_len {
+                    has_m = true
+                    m_rel = after_z_rel.to_u32()
+                }
+            }
+            ShpRecordRef {
+                record_number,
+                shape_type: st,
+                has_m,
+                num_parts: nparts.to_u32(),
+                num_points: npts.to_u32(),
+                content_start: base,
+                content_len,
+                xy_rel: xy_rel.to_u32(),
+                z_rel,
+                m_rel,
+            }
+        },
+    }
+}
+
+@inline(always)
+priv fn ShpRecordRef.parts_off(rec: ShpRecordRef) -> u64 { rec.content_start + 44u64 }
+
+@inline(always)
+priv fn ShpRecordRef.ptypes_off(rec: ShpRecordRef) -> u64 { rec.content_start + 44u64 + rec.num_parts.to_u64() * 4u64 }
+
+@inline(always)
+priv fn ShpRecordRef.xy_off(rec: ShpRecordRef) -> u64 { rec.content_start + rec.xy_rel.to_u64() }
+
+@inline(always)
+priv fn ShpRecordRef.z_off(rec: ShpRecordRef) -> u64 {
+    if rec.z_rel > 0u32 { rec.content_start + rec.z_rel.to_u64() } else { 0u64 }
+}
+
+@inline(always)
+priv fn ShpRecordRef.m_off(rec: ShpRecordRef) -> u64 {
+    if rec.m_rel > 0u32 { rec.content_start + rec.m_rel.to_u64() } else { 0u64 }
+}
+
+/// Read the 2D bounding box of a multi-vertex `ShpRecordRef` (or degenerate point bbox for Point*).
+pub fn ShpRecordRef.bbox_2d(rec: ShpRecordRef, data: [u8]) -> BBox2D {
+    match rec.shape_type {
+        .NullShape => BBox2D.zero(),
+        .Point | .PointM | .PointZ => {
+            let xyo: u64 = rec.xy_off()
+            let x: f64 = load_f64_le(data, xyo)
+            let y: f64 = load_f64_le(data, xyo + 8u64)
+            BBox2D { xmin: x, ymin: y, xmax: x, ymax: y }
+        },
+        _ => load_bbox_2d(data, rec.content_start + 4u64),
+    }
+}
+
+/// Read the full 4D bounding box of a `ShpRecordRef`.
+pub fn ShpRecordRef.bbox(rec: ShpRecordRef, data: [u8]) -> BBox {
+    let xyo: u64 = rec.xy_off()
+    let zo: u64 = rec.z_off()
+    let mo: u64 = rec.m_off()
+    match rec.shape_type {
+        .NullShape => BBox.zero(),
+        .Point => {
+            let x: f64 = load_f64_le(data, xyo)
+            let y: f64 = load_f64_le(data, xyo + 8u64)
+            BBox { xmin: x, ymin: y, xmax: x, ymax: y, zmin: 0.0, zmax: 0.0, mmin: 0.0, mmax: 0.0 }
+        },
+        .PointM => {
+            let x: f64 = load_f64_le(data, xyo)
+            let y: f64 = load_f64_le(data, xyo + 8u64)
+            let m: f64 = load_f64_le(data, mo)
+            BBox { xmin: x, ymin: y, xmax: x, ymax: y, zmin: 0.0, zmax: 0.0, mmin: m, mmax: m }
+        },
+        .PointZ => {
+            let x: f64 = load_f64_le(data, xyo)
+            let y: f64 = load_f64_le(data, xyo + 8u64)
+            let z: f64 = load_f64_le(data, zo)
+            let m: f64 = if rec.has_m { load_f64_le(data, mo) } else { NO_DATA }
+            BBox { xmin: x, ymin: y, xmax: x, ymax: y, zmin: z, zmax: z, mmin: m, mmax: m }
+        },
+        _ => {
+            let b2: BBox2D = load_bbox_2d(data, rec.content_start + 4u64)
+            let zmin: f64 = if zo > 0u64 { load_f64_le(data, zo) } else { 0.0 }
+            let zmax: f64 = if zo > 0u64 { load_f64_le(data, zo + 8u64) } else { 0.0 }
+            let mmin: f64 = if rec.has_m { load_f64_le(data, mo) } else { 0.0 }
+            let mmax: f64 = if rec.has_m { load_f64_le(data, mo + 8u64) } else { 0.0 }
+            BBox { xmin: b2.xmin, ymin: b2.ymin, xmax: b2.xmax, ymax: b2.ymax, zmin, zmax, mmin, mmax }
+        },
+    }
+}
+
+/// Zero-copy O(1) read of the `i`-th 2D vertex `(x, y)` in `rec`.
+@inline(always)
+pub fn ShpRecordRef.point_at(rec: ShpRecordRef, data: [u8], idx: u64) -> Point fails { ShapefileError } {
+    let n: u64 = rec.num_points.to_u64()
+    if idx >= n {
+        fail .IndexOutOfBounds { index: idx, count: n }
+    }
+    let off: u64 = rec.xy_off() + idx * 16u64
+    Point {
+        x: load_f64_le(data, off),
+        y: load_f64_le(data, off + 8u64),
+    }
+}
+
+/// Zero-copy O(1) read of the `i`-th `PointM` vertex in `rec`.
+@inline(always)
+pub fn ShpRecordRef.point_m_at(rec: ShpRecordRef, data: [u8], idx: u64) -> PointM fails { ShapefileError } {
+    let n: u64 = rec.num_points.to_u64()
+    if idx >= n {
+        fail .IndexOutOfBounds { index: idx, count: n }
+    }
+    let off: u64 = rec.xy_off() + idx * 16u64
+    let mo: u64 = rec.m_off()
+    let m: f64 = if rec.shape_type == .PointM {
+        load_f64_le(data, mo)
+    } else if rec.has_m {
+        clamp_m(load_f64_le(data, mo + 16u64 + idx * 8u64))
+    } else {
+        NO_DATA
+    }
+    PointM {
+        x: load_f64_le(data, off),
+        y: load_f64_le(data, off + 8u64),
+        m,
+    }
+}
+
+/// Zero-copy O(1) read of the `i`-th `PointZ` vertex in `rec`.
+@inline(always)
+pub fn ShpRecordRef.point_z_at(rec: ShpRecordRef, data: [u8], idx: u64) -> PointZ fails { ShapefileError } {
+    let n: u64 = rec.num_points.to_u64()
+    if idx >= n {
+        fail .IndexOutOfBounds { index: idx, count: n }
+    }
+    let off: u64 = rec.xy_off() + idx * 16u64
+    let zo: u64 = rec.z_off()
+    let mo: u64 = rec.m_off()
+    let z: f64 = if rec.shape_type == .PointZ {
+        load_f64_le(data, zo)
+    } else if zo > 0u64 {
+        load_f64_le(data, zo + 16u64 + idx * 8u64)
+    } else {
+        0.0
+    }
+    let m: f64 = if rec.shape_type == .PointZ {
+        if rec.has_m { load_f64_le(data, mo) } else { NO_DATA }
+    } else if rec.has_m {
+        clamp_m(load_f64_le(data, mo + 16u64 + idx * 8u64))
+    } else {
+        NO_DATA
+    }
+    PointZ {
+        x: load_f64_le(data, off),
+        y: load_f64_le(data, off + 8u64),
+        z,
+        m,
+    }
+}
+
+/// Zero-copy O(1) `(start, end)` vertex index range for part `part_idx` in a multi-part `ShpRecordRef`.
+@inline(always)
+pub fn ShpRecordRef.part_range(rec: ShpRecordRef, data: [u8], part_idx: u64) -> (u64, u64) fails { ShapefileError } {
+    let np: u64 = rec.num_parts.to_u64()
+    if part_idx >= np {
+        fail .IndexOutOfBounds { index: part_idx, count: np }
+    }
+    let po: u64 = rec.parts_off()
+    let start: u64 = std.bytes.load_i32_le(data, po + part_idx * 4u64).to_u64()
+    let end: u64 = if part_idx + 1u64 < np {
+        std.bytes.load_i32_le(data, po + (part_idx + 1u64) * 4u64).to_u64()
+    } else {
+        rec.num_points.to_u64()
+    }
+    (start, end)
+}
+
+/// Zero-copy O(1) `PatchType` for part `part_idx` in a `MultiPatch` `ShpRecordRef`.
+@inline(always)
+pub fn ShpRecordRef.patch_type_at(rec: ShpRecordRef, data: [u8], part_idx: u64) -> PatchType fails { ShapefileError } {
+    let np: u64 = rec.num_parts.to_u64()
+    if rec.shape_type != .MultiPatch || part_idx >= np {
+        fail .IndexOutOfBounds { index: part_idx, count: np }
+    }
+    let code: i32 = std.bytes.load_i32_le(data, rec.ptypes_off() + part_idx * 4u64)
+    PatchType.from_code(code)?
+}
+
+/// Compute the ESRI signed area of part `part_idx` directly over `[u8]` with zero heap allocations.
+pub fn ShpRecordRef.ring_signed_area(rec: ShpRecordRef, data: [u8], part_idx: u64) -> f64 fails { ShapefileError } {
+    let (start, end) = rec.part_range(data, part_idx)?
+    if end <= start + 1u64 {
+        return 0.0
+    }
+    let acc: f64 = 0.0
+    let i: u64 = start
+    let last: u64 = end - 1u64
+    let off: u64 = rec.xy_off() + start * 16u64
+    let x0: f64 = load_f64_le(data, off)
+    let y0: f64 = load_f64_le(data, off + 8u64)
+    while i < last {
+        off += 16u64
+        let x1: f64 = load_f64_le(data, off)
+        let y1: f64 = load_f64_le(data, off + 8u64)
+        acc = acc + (x1 - x0) * (y1 + y0)
+        x0 = x1
+        y0 = y1
+        i += 1u64
+    }
+    acc * 0.5
+}
+
+/// Classify part `part_idx` as `.Outer` (clockwise) or `.Inner` (hole) with zero heap allocations.
+@inline(always)
+pub fn ShpRecordRef.ring_kind(rec: ShpRecordRef, data: [u8], part_idx: u64) -> RingKind fails { ShapefileError } {
+    if rec.ring_signed_area(data, part_idx)? >= 0.0 { .Outer } else { .Inner }
+}
+
+// ---------------------------------------------------------------------------
+// Materializing validated ShpRecordRef -> owned Shape (single-pass loops!)
+// ---------------------------------------------------------------------------
+
+priv fn decode_parts_vec(data: [u8], parts_off: u64, nparts: u64) -> Vec<u32> {
+    let parts: Vec<u32> = Vec.with_capacity<u32>(nparts)
+    let i: u64 = 0u64
+    let off: u64 = parts_off
+    while i < nparts {
+        parts.push(std.bytes.load_u32_le(data, off))
+        off += 4u64
+        i += 1u64
+    }
+    parts
+}
+
+priv fn decode_points_2d(data: [u8], xy_off: u64, npts: u64) -> Vec<Point> {
+    let pts: Vec<Point> = Vec.with_capacity<Point>(npts)
+    let i: u64 = 0u64
+    let off: u64 = xy_off
+    while i < npts {
+        pts.push(Point {
+            x: load_f64_le(data, off),
+            y: load_f64_le(data, off + 8u64),
+        })
+        off += 16u64
+        i += 1u64
+    }
+    pts
+}
+
+priv fn decode_points_m(data: [u8], xy_off: u64, m_off: u64, has_m: bool, npts: u64) -> Vec<PointM> {
+    let pts: Vec<PointM> = Vec.with_capacity<PointM>(npts)
+    let i: u64 = 0u64
+    let xyo: u64 = xy_off
+    if has_m {
+        let mo: u64 = m_off + 16u64
+        while i < npts {
+            pts.push(PointM {
+                x: load_f64_le(data, xyo),
+                y: load_f64_le(data, xyo + 8u64),
+                m: clamp_m(load_f64_le(data, mo)),
+            })
+            xyo += 16u64
+            mo += 8u64
+            i += 1u64
+        }
+    } else {
+        while i < npts {
+            pts.push(PointM {
+                x: load_f64_le(data, xyo),
+                y: load_f64_le(data, xyo + 8u64),
+                m: NO_DATA,
+            })
+            xyo += 16u64
+            i += 1u64
+        }
+    }
+    pts
+}
+
+priv fn decode_points_z(data: [u8], xy_off: u64, z_off: u64, m_off: u64, has_m: bool, npts: u64) -> Vec<PointZ> {
+    let pts: Vec<PointZ> = Vec.with_capacity<PointZ>(npts)
+    let i: u64 = 0u64
+    let xyo: u64 = xy_off
+    let zo: u64 = z_off + 16u64
+    if has_m {
+        let mo: u64 = m_off + 16u64
+        while i < npts {
+            pts.push(PointZ {
+                x: load_f64_le(data, xyo),
+                y: load_f64_le(data, xyo + 8u64),
+                z: load_f64_le(data, zo),
+                m: clamp_m(load_f64_le(data, mo)),
+            })
+            xyo += 16u64
+            zo += 8u64
+            mo += 8u64
+            i += 1u64
+        }
+    } else {
+        while i < npts {
+            pts.push(PointZ {
+                x: load_f64_le(data, xyo),
+                y: load_f64_le(data, xyo + 8u64),
+                z: load_f64_le(data, zo),
+                m: NO_DATA,
+            })
+            xyo += 16u64
+            zo += 8u64
+            i += 1u64
+        }
+    }
+    pts
+}
+
+/// Materialize a validated `ShpRecordRef` into an owned `Shape` using single-pass decoding.
+pub fn ShpRecordRef.to_shape(rec: ShpRecordRef, data: [u8]) -> Shape fails { ShapefileError } {
+    let nparts: u64 = rec.num_parts.to_u64()
+    let npts: u64 = rec.num_points.to_u64()
+    let po: u64 = rec.parts_off()
+    let xyo: u64 = rec.xy_off()
+    let zo: u64 = rec.z_off()
+    let mo: u64 = rec.m_off()
+    match rec.shape_type {
+        .NullShape => .NullShape,
+        .Point => .Point(Point {
+            x: load_f64_le(data, xyo),
+            y: load_f64_le(data, xyo + 8u64),
+        }),
+        .PointM => .PointM(PointM {
+            x: load_f64_le(data, xyo),
+            y: load_f64_le(data, xyo + 8u64),
+            m: load_f64_le(data, mo),
+        }),
+        .PointZ => .PointZ(PointZ {
+            x: load_f64_le(data, xyo),
+            y: load_f64_le(data, xyo + 8u64),
+            z: load_f64_le(data, zo),
+            m: if rec.has_m { load_f64_le(data, mo) } else { NO_DATA },
+        }),
+        .MultiPoint => .MultiPoint(MultiPoint {
+            bbox: load_bbox_2d(data, rec.content_start + 4u64),
+            points: decode_points_2d(data, xyo, npts),
+        }),
+        .MultiPointM => .MultiPointM(MultiPointM {
+            bbox: load_bbox_2d(data, rec.content_start + 4u64),
+            mmin: if rec.has_m { load_f64_le(data, mo) } else { 0.0 },
+            mmax: if rec.has_m { load_f64_le(data, mo + 8u64) } else { 0.0 },
+            has_m: rec.has_m,
+            points: decode_points_m(data, xyo, mo, rec.has_m, npts),
+        }),
+        .MultiPointZ => .MultiPointZ(MultiPointZ {
+            bbox: rec.bbox(data),
+            has_m: rec.has_m,
+            points: decode_points_z(data, xyo, zo, mo, rec.has_m, npts),
+        }),
+        .PolyLine => .PolyLine(PolyLine {
+            bbox: load_bbox_2d(data, rec.content_start + 4u64),
+            parts: decode_parts_vec(data, po, nparts),
+            points: decode_points_2d(data, xyo, npts),
+        }),
+        .PolyLineM => .PolyLineM(PolyLineM {
+            bbox: load_bbox_2d(data, rec.content_start + 4u64),
+            mmin: if rec.has_m { load_f64_le(data, mo) } else { 0.0 },
+            mmax: if rec.has_m { load_f64_le(data, mo + 8u64) } else { 0.0 },
+            has_m: rec.has_m,
+            parts: decode_parts_vec(data, po, nparts),
+            points: decode_points_m(data, xyo, mo, rec.has_m, npts),
+        }),
+        .PolyLineZ => .PolyLineZ(PolyLineZ {
+            bbox: rec.bbox(data),
+            has_m: rec.has_m,
+            parts: decode_parts_vec(data, po, nparts),
+            points: decode_points_z(data, xyo, zo, mo, rec.has_m, npts),
+        }),
+        .Polygon => .Polygon(Polygon {
+            bbox: load_bbox_2d(data, rec.content_start + 4u64),
+            parts: decode_parts_vec(data, po, nparts),
+            points: decode_points_2d(data, xyo, npts),
+        }),
+        .PolygonM => .PolygonM(PolygonM {
+            bbox: load_bbox_2d(data, rec.content_start + 4u64),
+            mmin: if rec.has_m { load_f64_le(data, mo) } else { 0.0 },
+            mmax: if rec.has_m { load_f64_le(data, mo + 8u64) } else { 0.0 },
+            has_m: rec.has_m,
+            parts: decode_parts_vec(data, po, nparts),
+            points: decode_points_m(data, xyo, mo, rec.has_m, npts),
+        }),
+        .PolygonZ => .PolygonZ(PolygonZ {
+            bbox: rec.bbox(data),
+            has_m: rec.has_m,
+            parts: decode_parts_vec(data, po, nparts),
+            points: decode_points_z(data, xyo, zo, mo, rec.has_m, npts),
+        }),
+        .MultiPatch => {
+            let pto: u64 = rec.ptypes_off()
+            let part_types: Vec<PatchType> = Vec.with_capacity<PatchType>(nparts)
+            let j: u64 = 0u64
+            while j < nparts {
+                let pt_code: i32 = std.bytes.load_i32_le(data, pto + j * 4u64)
+                part_types.push(PatchType.from_code(pt_code)?)
+                j += 1u64
+            }
+            .MultiPatch(MultiPatch {
+                bbox: rec.bbox(data),
+                has_m: rec.has_m,
+                parts: decode_parts_vec(data, po, nparts),
+                part_types,
+                points: decode_points_z(data, xyo, zo, mo, rec.has_m, npts),
+            })
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ShpReader (compact <= 48B zero-copy @derive(Copy) streaming reader over [u8])
+// ---------------------------------------------------------------------------
+
+/// Streaming, zero-copy `@derive(Copy)` reader for ESRI `.shp` byte slices.
+@derive(Copy)
+pub struct ShpReader {
+    priv data: [u8]
+    priv pos: u64
+    priv file_end: u64
+    priv max_points: u32
+    priv max_parts: u32
+    priv shape_type: ShapeType
+}
+
+priv fn clamp_limit_u32(v: u64) -> u32 {
+    if v > 4_294_967_295u64 { 4_294_967_295u32 } else { v.to_u32() }
+}
+
+/// Open a `.shp` byte slice with default anti-DoS limits (zero heap allocations).
+pub fn ShpReader.new(data: [u8]) -> ShpReader fails { ShapefileError } {
+    ShpReader.with_limits(data, Limits.default())?
+}
+
+/// Open a `.shp` byte slice with explicit safety limits (zero heap allocations).
+pub fn ShpReader.with_limits(data: [u8], limits: Limits) -> ShpReader fails { ShapefileError } {
+    let hdr: ShpHeader = parse_shp_header(data)?
+    ShpReader {
+        data,
+        pos: SHP_HEADER_SIZE,
+        file_end: hdr.byte_len(),
+        max_points: clamp_limit_u32(limits.max_points_per_shape),
+        max_parts: clamp_limit_u32(limits.max_parts_per_shape),
+        shape_type: hdr.shape_type,
+    }
+}
+
+/// Return the parsed 100-byte `.shp` header (zero heap allocations).
+pub fn ShpReader.header(r: ShpReader) -> ShpHeader {
+    ShpHeader {
+        file_length_words: (r.file_end / 2u64).to_i32(),
+        version: SHP_VERSION,
+        shape_type: r.shape_type,
+        bbox: BBox {
+            xmin: load_f64_le(r.data, 36u64),
+            ymin: load_f64_le(r.data, 44u64),
+            xmax: load_f64_le(r.data, 52u64),
+            ymax: load_f64_le(r.data, 60u64),
+            zmin: load_f64_le(r.data, 68u64),
+            zmax: load_f64_le(r.data, 76u64),
+            mmin: load_f64_le(r.data, 84u64),
+            mmax: load_f64_le(r.data, 92u64),
+        },
+    }
+}
+
+/// Return the file's declared `ShapeType`.
+@inline(always)
+pub fn ShpReader.shape_type(r: ShpReader) -> ShapeType { r.shape_type }
+
+/// Current byte offset within the `.shp` buffer.
+@inline(always)
+pub fn ShpReader.pos(r: ShpReader) -> u64 { r.pos }
+
+/// Declared logical end of file (`header.file_length_words * 2`).
+@inline(always)
+pub fn ShpReader.file_end(r: ShpReader) -> u64 { r.file_end }
+
+/// True iff the reader has reached `file_end`.
+@inline(always)
+pub fn ShpReader.is_eof(r: ShpReader) -> bool { r.pos >= r.file_end }
+
+/// Return the underlying `.shp` byte slice.
+@inline(always)
+pub fn ShpReader.bytes(r: ShpReader) -> [u8] { r.data }
+
+/// Advance and return the next validated `ShpRecordRef` with zero heap allocations.
+pub fn ShpReader.next_record_ref(mut r: ShpReader) -> Option<ShpRecordRef> fails { ShapefileError } {
+    if r.pos >= r.file_end {
+        return .None
+    }
+    if r.pos + SHP_RECORD_HEADER_SIZE > r.data.len() || r.pos + SHP_RECORD_HEADER_SIZE > r.file_end {
+        fail .UnexpectedEof { offset: r.pos, needed: SHP_RECORD_HEADER_SIZE }
+    }
+    let rec_num: i32 = std.bytes.load_i32_be(r.data, r.pos)
+    let content_words: i32 = std.bytes.load_i32_be(r.data, r.pos + 4u64)
+    if content_words < 2i32 || content_words > MAX_WORD_LENGTH {
+        fail .InvalidRecordSize
+    }
+    let content_len: u64 = content_words.to_u64() * 2u64
+    let content_start: u64 = r.pos + SHP_RECORD_HEADER_SIZE
+    let content_end: u64 = content_start + content_len
+    if content_end > r.data.len() {
+        fail .UnexpectedEof { offset: content_start, needed: content_len }
+    }
+    if content_end > r.file_end {
+        fail .InvalidRecordSize
+    }
+    r.pos = content_end
+    let lim: Limits = Limits {
+        max_points_per_shape: r.max_points.to_u64(),
+        max_parts_per_shape: r.max_parts.to_u64(),
+        max_records: DEFAULT_MAX_RECORDS,
+        max_dbf_fields: DEFAULT_MAX_DBF_FIELDS,
+    }
+    let rec: ShpRecordRef = validate_record_ref(r.data, rec_num, content_start, content_len, lim)?
+    .Some(rec)
+}
+
+/// Zero-allocation typed streaming read of the next 2D `Point` record (fails on mismatch).
+pub fn ShpReader.next_point(mut r: ShpReader) -> Option<Point> fails { ShapefileError } {
+    let .Some(rec) = r.next_record_ref()? else { return .None }
+    if rec.shape_type != .Point {
+        fail .MismatchShapeType { expected: .Point, actual: rec.shape_type }
+    }
+    let xyo: u64 = rec.xy_off()
+    .Some(Point {
+        x: load_f64_le(r.data, xyo),
+        y: load_f64_le(r.data, xyo + 8u64),
+    })
+}
+
+/// Zero-allocation typed streaming read of the next `PointM` record (fails on mismatch).
+pub fn ShpReader.next_point_m(mut r: ShpReader) -> Option<PointM> fails { ShapefileError } {
+    let .Some(rec) = r.next_record_ref()? else { return .None }
+    if rec.shape_type != .PointM {
+        fail .MismatchShapeType { expected: .PointM, actual: rec.shape_type }
+    }
+    let xyo: u64 = rec.xy_off()
+    .Some(PointM {
+        x: load_f64_le(r.data, xyo),
+        y: load_f64_le(r.data, xyo + 8u64),
+        m: load_f64_le(r.data, rec.m_off()),
+    })
+}
+
+/// Zero-allocation typed streaming read of the next `PointZ` record (fails on mismatch).
+pub fn ShpReader.next_point_z(mut r: ShpReader) -> Option<PointZ> fails { ShapefileError } {
+    let .Some(rec) = r.next_record_ref()? else { return .None }
+    if rec.shape_type != .PointZ {
+        fail .MismatchShapeType { expected: .PointZ, actual: rec.shape_type }
+    }
+    let xyo: u64 = rec.xy_off()
+    .Some(PointZ {
+        x: load_f64_le(r.data, xyo),
+        y: load_f64_le(r.data, xyo + 8u64),
+        z: load_f64_le(r.data, rec.z_off()),
+        m: if rec.has_m { load_f64_le(r.data, rec.m_off()) } else { NO_DATA },
+    })
+}
+
+/// Advance and materialize the next `Shape` record.
+pub fn ShpReader.next_shape(mut r: ShpReader) -> Option<Shape> fails { ShapefileError } {
+    let .Some(rec) = r.next_record_ref()? else { return .None }
+    .Some(rec.to_shape(r.data)?)
+}
+
+/// Advance and materialize the next `(RecordHeader, Shape)` pair.
+pub fn ShpReader.next_shape_with_header(mut r: ShpReader) -> Option<(RecordHeader, Shape)> fails { ShapefileError } {
+    let .Some(rec) = r.next_record_ref()? else { return .None }
+    let rh: RecordHeader = RecordHeader {
+        record_number: rec.record_number,
+        content_length_words: (rec.content_len / 2u64).to_i32(),
+    }
+    let shp: Shape = rec.to_shape(r.data)?
+    .Some((rh, shp))
+}
+
+/// Read all shapes from a `.shp` byte slice into a `Vec<Shape>`.
+pub fn read_all_shapes(data: [u8]) -> Vec<Shape> fails { ShapefileError } {
+    read_all_shapes_with_limits(data, Limits.default())?
+}
+
+/// Read all shapes from a `.shp` byte slice with explicit safety limits.
+pub fn read_all_shapes_with_limits(data: [u8], limits: Limits) -> Vec<Shape> fails { ShapefileError } {
+    let r: ShpReader = ShpReader.with_limits(data, limits)?
+    let out: Vec<Shape> = []
+    loop {
+        match r.next_shape()? {
+            .Some(s) => {
+                if out.len() >= limits.max_records {
+                    fail .AllocationLimitExceeded { requested: out.len() + 1u64, limit: limits.max_records }
+                }
+                out.push(move s)
+            },
+            .None => break,
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// ShpWriter (simultaneous .shp + .shx writer with automatic bbox & word lengths)
+// ---------------------------------------------------------------------------
+
+/// Finalized `.shp` and `.shx` byte buffers together with the finalized header.
+pub struct ShpOutput {
+    pub shp: Vec<u8>
+    pub shx: Vec<u8>
+    pub header: ShpHeader
+}
+
+/// Writer producing valid, synchronized `.shp` and `.shx` buffers simultaneously.
+pub struct ShpWriter {
+    priv shp: std.bytes.Bytes
+    priv shx: std.bytes.Bytes
+    priv shape_type: ShapeType
+    priv next_rec_num: i32
+    priv shp_words: i32
+    priv has_xy: bool
+    priv has_z: bool
+    priv has_m: bool
+    priv bbox: BBox
+}
+
+priv fn push_empty_header(mut buf: std.bytes.Bytes, st: ShapeType) {
+    buf.push_u32_be(SHP_FILE_CODE.to_u32())
+    // 5 unused i32 = 20 zero bytes
+    let i: u64 = 0u64
+    while i < 5u64 {
+        buf.push_u32_be(0u32)
+        i += 1u64
+    }
+    buf.push_u32_be(SHP_HEADER_WORDS.to_u32())
+    buf.push_u32_le(SHP_VERSION.to_u32())
+    buf.push_u32_le(st.to_code().to_u32())
+    // 8 f64 bbox placeholders = 64 zero bytes
+    let j: u64 = 0u64
+    while j < 8u64 {
+        buf.push_u64_le(0u64)
+        j += 1u64
+    }
+}
+
+priv fn patch_header(mut buf: std.bytes.Bytes, file_length_words: i32, st: ShapeType, bbox: BBox) {
+    buf.put_u32_be(24u64, file_length_words.to_u32())
+    buf.put_u32_le(32u64, st.to_code().to_u32())
+    put_f64_le(mut buf, 36u64, bbox.xmin)
+    put_f64_le(mut buf, 44u64, bbox.ymin)
+    put_f64_le(mut buf, 52u64, bbox.xmax)
+    put_f64_le(mut buf, 60u64, bbox.ymax)
+    put_f64_le(mut buf, 68u64, bbox.zmin)
+    put_f64_le(mut buf, 76u64, bbox.zmax)
+    put_f64_le(mut buf, 84u64, bbox.mmin)
+    put_f64_le(mut buf, 92u64, bbox.mmax)
+}
+
+/// Create a new `ShpWriter` configured for `shape_type`.
+pub fn ShpWriter.new(shape_type: ShapeType) -> ShpWriter {
+    let shp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let shx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    push_empty_header(mut shp, shape_type)
+    push_empty_header(mut shx, shape_type)
+    ShpWriter {
+        shp,
+        shx,
+        shape_type,
+        next_rec_num: 1i32,
+        shp_words: SHP_HEADER_WORDS,
+        has_xy: false,
+        has_z: false,
+        has_m: false,
+        bbox: BBox.zero(),
+    }
+}
+
+priv fn ShpWriter.grow_xy(mut w: ShpWriter, xmin: f64, ymin: f64, xmax: f64, ymax: f64) {
+    if !w.has_xy {
+        w.bbox.xmin = xmin
+        w.bbox.ymin = ymin
+        w.bbox.xmax = xmax
+        w.bbox.ymax = ymax
+        w.has_xy = true
+    } else {
+        if xmin < w.bbox.xmin { w.bbox.xmin = xmin }
+        if ymin < w.bbox.ymin { w.bbox.ymin = ymin }
+        if xmax > w.bbox.xmax { w.bbox.xmax = xmax }
+        if ymax > w.bbox.ymax { w.bbox.ymax = ymax }
+    }
+}
+
+priv fn ShpWriter.grow_z(mut w: ShpWriter, zmin: f64, zmax: f64) {
+    if !w.has_z {
+        w.bbox.zmin = zmin
+        w.bbox.zmax = zmax
+        w.has_z = true
+    } else {
+        if zmin < w.bbox.zmin { w.bbox.zmin = zmin }
+        if zmax > w.bbox.zmax { w.bbox.zmax = zmax }
+    }
+}
+
+priv fn ShpWriter.grow_m(mut w: ShpWriter, mmin: f64, mmax: f64) {
+    if is_no_data(mmin) && is_no_data(mmax) {
+        return
+    }
+    if !w.has_m {
+        w.bbox.mmin = mmin
+        w.bbox.mmax = mmax
+        w.has_m = true
+    } else {
+        if !is_no_data(mmin) && mmin < w.bbox.mmin { w.bbox.mmin = mmin }
+        if !is_no_data(mmax) && mmax > w.bbox.mmax { w.bbox.mmax = mmax }
+    }
+}
+
+priv fn push_bbox_2d(mut buf: std.bytes.Bytes, b: BBox2D) {
+    push_f64_le(mut buf, b.xmin)
+    push_f64_le(mut buf, b.ymin)
+    push_f64_le(mut buf, b.xmax)
+    push_f64_le(mut buf, b.ymax)
+}
+
+priv fn push_parts_u32(mut buf: std.bytes.Bytes, parts: [u32]) {
+    let i: u64 = 0u64
+    let n: u64 = parts.len()
+    while i < n {
+        buf.push_u32_le(parts[i])
+        i += 1u64
+    }
+}
+
+priv fn push_points_2d(mut buf: std.bytes.Bytes, pts: [Point]) {
+    let i: u64 = 0u64
+    let n: u64 = pts.len()
+    while i < n {
+        let p: Point = pts[i]
+        push_f64_le(mut buf, p.x)
+        push_f64_le(mut buf, p.y)
+        i += 1u64
+    }
+}
+
+priv fn push_points_m(mut buf: std.bytes.Bytes, pts: [PointM], mmin: f64, mmax: f64) {
+    let i: u64 = 0u64
+    let n: u64 = pts.len()
+    while i < n {
+        let p: PointM = pts[i]
+        push_f64_le(mut buf, p.x)
+        push_f64_le(mut buf, p.y)
+        i += 1u64
+    }
+    push_f64_le(mut buf, mmin)
+    push_f64_le(mut buf, mmax)
+    i = 0u64
+    while i < n {
+        push_f64_le(mut buf, pts[i].m)
+        i += 1u64
+    }
+}
+
+priv fn push_points_z(mut buf: std.bytes.Bytes, pts: [PointZ], zmin: f64, zmax: f64, mmin: f64, mmax: f64, write_m: bool) {
+    let i: u64 = 0u64
+    let n: u64 = pts.len()
+    while i < n {
+        let p: PointZ = pts[i]
+        push_f64_le(mut buf, p.x)
+        push_f64_le(mut buf, p.y)
+        i += 1u64
+    }
+    push_f64_le(mut buf, zmin)
+    push_f64_le(mut buf, zmax)
+    i = 0u64
+    while i < n {
+        push_f64_le(mut buf, pts[i].z)
+        i += 1u64
+    }
+    if write_m {
+        push_f64_le(mut buf, mmin)
+        push_f64_le(mut buf, mmax)
+        i = 0u64
+        while i < n {
+            push_f64_le(mut buf, pts[i].m)
+            i += 1u64
+        }
+    }
+}
+
+priv fn ShpWriter.begin_record(mut w: ShpWriter, content_bytes: u64, st: ShapeType) fails { ShapefileError } {
+    if content_bytes < 4u64 || (content_bytes % 2u64) != 0u64 {
+        fail .InvalidRecordSize
+    }
+    let content_words_u64: u64 = content_bytes / 2u64
+    if content_words_u64 > MAX_WORD_LENGTH.to_u64() {
+        fail .InvalidRecordSize
+    }
+    let content_words: i32 = content_words_u64.to_i32()
+    let rec_total_words: u64 = 4u64 + content_words_u64
+    if w.shp_words.to_u64() + rec_total_words > MAX_WORD_LENGTH.to_u64() {
+        fail .InvalidRecordSize
+    }
+    // SHX entry: (offset_words BE, content_length_words BE)
+    w.shx.push_u32_be(w.shp_words.to_u32())
+    w.shx.push_u32_be(content_words.to_u32())
+    // SHP record header: (record_number BE, content_length_words BE) + ShapeType LE
+    w.shp.push_u32_be(w.next_rec_num.to_u32())
+    w.shp.push_u32_be(content_words.to_u32())
+    w.shp.push_u32_le(st.to_code().to_u32())
+    w.next_rec_num += 1i32
+    w.shp_words += rec_total_words.to_i32()
+}
+
+/// Append a shape record to both `.shp` and `.shx`, updating the global bounding box.
+///
+/// `Shape.NullShape` is permitted inside any shapefile regardless of the writer's `shape_type`.
+pub fn ShpWriter.write_shape(mut w: ShpWriter, shape: Shape) fails { ShapefileError } {
+    let st: ShapeType = shape.shape_type()
+    if st != .NullShape && w.shape_type != .NullShape && st != w.shape_type {
+        fail .MismatchShapeType { expected: w.shape_type, actual: st }
+    }
+    if w.shape_type == .NullShape && st != .NullShape {
+        w.shape_type = st
+    }
+    match shape {
+        .NullShape => {
+            w.begin_record(4u64, .NullShape)?
+        },
+        .Point(p) => {
+            w.begin_record(20u64, .Point)?
+            push_f64_le(mut w.shp, p.x)
+            push_f64_le(mut w.shp, p.y)
+            w.grow_xy(p.x, p.y, p.x, p.y)
+        },
+        .PointM(p) => {
+            w.begin_record(28u64, .PointM)?
+            push_f64_le(mut w.shp, p.x)
+            push_f64_le(mut w.shp, p.y)
+            push_f64_le(mut w.shp, p.m)
+            w.grow_xy(p.x, p.y, p.x, p.y)
+            w.grow_m(p.m, p.m)
+        },
+        .PointZ(p) => {
+            w.begin_record(36u64, .PointZ)?
+            push_f64_le(mut w.shp, p.x)
+            push_f64_le(mut w.shp, p.y)
+            push_f64_le(mut w.shp, p.z)
+            push_f64_le(mut w.shp, p.m)
+            w.grow_xy(p.x, p.y, p.x, p.y)
+            w.grow_z(p.z, p.z)
+            w.grow_m(p.m, p.m)
+        },
+        .MultiPoint(mp) => {
+            let npts: u64 = mp.points.len()
+            let content_bytes: u64 = 40u64 + npts * 16u64
+            w.begin_record(content_bytes, .MultiPoint)?
+            push_bbox_2d(mut w.shp, mp.bbox)
+            w.shp.push_u32_le(npts.to_u32())
+            push_points_2d(mut w.shp, mp.points.view_of())
+            if npts > 0u64 {
+                w.grow_xy(mp.bbox.xmin, mp.bbox.ymin, mp.bbox.xmax, mp.bbox.ymax)
+            }
+        },
+        .MultiPointM(mp) => {
+            let npts: u64 = mp.points.len()
+            let content_bytes: u64 = 40u64 + npts * 16u64 + (if mp.has_m { 16u64 + npts * 8u64 } else { 0u64 })
+            w.begin_record(content_bytes, .MultiPointM)?
+            push_bbox_2d(mut w.shp, mp.bbox)
+            w.shp.push_u32_le(npts.to_u32())
+            if mp.has_m {
+                push_points_m(mut w.shp, mp.points.view_of(), mp.mmin, mp.mmax)
+                if npts > 0u64 {
+                    w.grow_m(mp.mmin, mp.mmax)
+                }
+            } else {
+                let i: u64 = 0u64
+                while i < npts {
+                    push_f64_le(mut w.shp, mp.points[i].x)
+                    push_f64_le(mut w.shp, mp.points[i].y)
+                    i += 1u64
+                }
+            }
+            if npts > 0u64 {
+                w.grow_xy(mp.bbox.xmin, mp.bbox.ymin, mp.bbox.xmax, mp.bbox.ymax)
+            }
+        },
+        .MultiPointZ(mp) => {
+            let npts: u64 = mp.points.len()
+            let content_bytes: u64 = 40u64 + npts * 16u64 + 16u64 + npts * 8u64 + (if mp.has_m { 16u64 + npts * 8u64 } else { 0u64 })
+            w.begin_record(content_bytes, .MultiPointZ)?
+            push_bbox_2d(mut w.shp, BBox2D { xmin: mp.bbox.xmin, ymin: mp.bbox.ymin, xmax: mp.bbox.xmax, ymax: mp.bbox.ymax })
+            w.shp.push_u32_le(npts.to_u32())
+            push_points_z(mut w.shp, mp.points.view_of(), mp.bbox.zmin, mp.bbox.zmax, mp.bbox.mmin, mp.bbox.mmax, mp.has_m)
+            if npts > 0u64 {
+                w.grow_xy(mp.bbox.xmin, mp.bbox.ymin, mp.bbox.xmax, mp.bbox.ymax)
+                w.grow_z(mp.bbox.zmin, mp.bbox.zmax)
+                if mp.has_m { w.grow_m(mp.bbox.mmin, mp.bbox.mmax) }
+            }
+        },
+        .PolyLine(pl) => {
+            let nparts: u64 = pl.parts.len()
+            let npts: u64 = pl.points.len()
+            let content_bytes: u64 = 44u64 + nparts * 4u64 + npts * 16u64
+            w.begin_record(content_bytes, .PolyLine)?
+            push_bbox_2d(mut w.shp, pl.bbox)
+            w.shp.push_u32_le(nparts.to_u32())
+            w.shp.push_u32_le(npts.to_u32())
+            push_parts_u32(mut w.shp, pl.parts.view_of())
+            push_points_2d(mut w.shp, pl.points.view_of())
+            if npts > 0u64 {
+                w.grow_xy(pl.bbox.xmin, pl.bbox.ymin, pl.bbox.xmax, pl.bbox.ymax)
+            }
+        },
+        .PolyLineM(pl) => {
+            let nparts: u64 = pl.parts.len()
+            let npts: u64 = pl.points.len()
+            let content_bytes: u64 = 44u64 + nparts * 4u64 + npts * 16u64 + (if pl.has_m { 16u64 + npts * 8u64 } else { 0u64 })
+            w.begin_record(content_bytes, .PolyLineM)?
+            push_bbox_2d(mut w.shp, pl.bbox)
+            w.shp.push_u32_le(nparts.to_u32())
+            w.shp.push_u32_le(npts.to_u32())
+            push_parts_u32(mut w.shp, pl.parts.view_of())
+            if pl.has_m {
+                push_points_m(mut w.shp, pl.points.view_of(), pl.mmin, pl.mmax)
+                if npts > 0u64 { w.grow_m(pl.mmin, pl.mmax) }
+            } else {
+                let i: u64 = 0u64
+                while i < npts {
+                    push_f64_le(mut w.shp, pl.points[i].x)
+                    push_f64_le(mut w.shp, pl.points[i].y)
+                    i += 1u64
+                }
+            }
+            if npts > 0u64 {
+                w.grow_xy(pl.bbox.xmin, pl.bbox.ymin, pl.bbox.xmax, pl.bbox.ymax)
+            }
+        },
+        .PolyLineZ(pl) => {
+            let nparts: u64 = pl.parts.len()
+            let npts: u64 = pl.points.len()
+            let content_bytes: u64 = 44u64 + nparts * 4u64 + npts * 16u64 + 16u64 + npts * 8u64 + (if pl.has_m { 16u64 + npts * 8u64 } else { 0u64 })
+            w.begin_record(content_bytes, .PolyLineZ)?
+            push_bbox_2d(mut w.shp, BBox2D { xmin: pl.bbox.xmin, ymin: pl.bbox.ymin, xmax: pl.bbox.xmax, ymax: pl.bbox.ymax })
+            w.shp.push_u32_le(nparts.to_u32())
+            w.shp.push_u32_le(npts.to_u32())
+            push_parts_u32(mut w.shp, pl.parts.view_of())
+            push_points_z(mut w.shp, pl.points.view_of(), pl.bbox.zmin, pl.bbox.zmax, pl.bbox.mmin, pl.bbox.mmax, pl.has_m)
+            if npts > 0u64 {
+                w.grow_xy(pl.bbox.xmin, pl.bbox.ymin, pl.bbox.xmax, pl.bbox.ymax)
+                w.grow_z(pl.bbox.zmin, pl.bbox.zmax)
+                if pl.has_m { w.grow_m(pl.bbox.mmin, pl.bbox.mmax) }
+            }
+        },
+        .Polygon(pg) => {
+            let nparts: u64 = pg.parts.len()
+            let npts: u64 = pg.points.len()
+            let content_bytes: u64 = 44u64 + nparts * 4u64 + npts * 16u64
+            w.begin_record(content_bytes, .Polygon)?
+            push_bbox_2d(mut w.shp, pg.bbox)
+            w.shp.push_u32_le(nparts.to_u32())
+            w.shp.push_u32_le(npts.to_u32())
+            push_parts_u32(mut w.shp, pg.parts.view_of())
+            push_points_2d(mut w.shp, pg.points.view_of())
+            if npts > 0u64 {
+                w.grow_xy(pg.bbox.xmin, pg.bbox.ymin, pg.bbox.xmax, pg.bbox.ymax)
+            }
+        },
+        .PolygonM(pg) => {
+            let nparts: u64 = pg.parts.len()
+            let npts: u64 = pg.points.len()
+            let content_bytes: u64 = 44u64 + nparts * 4u64 + npts * 16u64 + (if pg.has_m { 16u64 + npts * 8u64 } else { 0u64 })
+            w.begin_record(content_bytes, .PolygonM)?
+            push_bbox_2d(mut w.shp, pg.bbox)
+            w.shp.push_u32_le(nparts.to_u32())
+            w.shp.push_u32_le(npts.to_u32())
+            push_parts_u32(mut w.shp, pg.parts.view_of())
+            if pg.has_m {
+                push_points_m(mut w.shp, pg.points.view_of(), pg.mmin, pg.mmax)
+                if npts > 0u64 { w.grow_m(pg.mmin, pg.mmax) }
+            } else {
+                let i: u64 = 0u64
+                while i < npts {
+                    push_f64_le(mut w.shp, pg.points[i].x)
+                    push_f64_le(mut w.shp, pg.points[i].y)
+                    i += 1u64
+                }
+            }
+            if npts > 0u64 {
+                w.grow_xy(pg.bbox.xmin, pg.bbox.ymin, pg.bbox.xmax, pg.bbox.ymax)
+            }
+        },
+        .PolygonZ(pg) => {
+            let nparts: u64 = pg.parts.len()
+            let npts: u64 = pg.points.len()
+            let content_bytes: u64 = 44u64 + nparts * 4u64 + npts * 16u64 + 16u64 + npts * 8u64 + (if pg.has_m { 16u64 + npts * 8u64 } else { 0u64 })
+            w.begin_record(content_bytes, .PolygonZ)?
+            push_bbox_2d(mut w.shp, BBox2D { xmin: pg.bbox.xmin, ymin: pg.bbox.ymin, xmax: pg.bbox.xmax, ymax: pg.bbox.ymax })
+            w.shp.push_u32_le(nparts.to_u32())
+            w.shp.push_u32_le(npts.to_u32())
+            push_parts_u32(mut w.shp, pg.parts.view_of())
+            push_points_z(mut w.shp, pg.points.view_of(), pg.bbox.zmin, pg.bbox.zmax, pg.bbox.mmin, pg.bbox.mmax, pg.has_m)
+            if npts > 0u64 {
+                w.grow_xy(pg.bbox.xmin, pg.bbox.ymin, pg.bbox.xmax, pg.bbox.ymax)
+                w.grow_z(pg.bbox.zmin, pg.bbox.zmax)
+                if pg.has_m { w.grow_m(pg.bbox.mmin, pg.bbox.mmax) }
+            }
+        },
+        .MultiPatch(mp) => {
+            let nparts: u64 = mp.parts.len()
+            if mp.part_types.len() != nparts {
+                fail .InvalidRecordSize
+            }
+            let npts: u64 = mp.points.len()
+            let content_bytes: u64 = 44u64 + nparts * 8u64 + npts * 16u64 + 16u64 + npts * 8u64 + (if mp.has_m { 16u64 + npts * 8u64 } else { 0u64 })
+            w.begin_record(content_bytes, .MultiPatch)?
+            push_bbox_2d(mut w.shp, BBox2D { xmin: mp.bbox.xmin, ymin: mp.bbox.ymin, xmax: mp.bbox.xmax, ymax: mp.bbox.ymax })
+            w.shp.push_u32_le(nparts.to_u32())
+            w.shp.push_u32_le(npts.to_u32())
+            push_parts_u32(mut w.shp, mp.parts.view_of())
+            let j: u64 = 0u64
+            while j < nparts {
+                w.shp.push_u32_le(mp.part_types[j].to_code().to_u32())
+                j += 1u64
+            }
+            push_points_z(mut w.shp, mp.points.view_of(), mp.bbox.zmin, mp.bbox.zmax, mp.bbox.mmin, mp.bbox.mmax, mp.has_m)
+            if npts > 0u64 {
+                w.grow_xy(mp.bbox.xmin, mp.bbox.ymin, mp.bbox.xmax, mp.bbox.ymax)
+                w.grow_z(mp.bbox.zmin, mp.bbox.zmax)
+                if mp.has_m { w.grow_m(mp.bbox.mmin, mp.bbox.mmax) }
+            }
+        },
+    }
+}
+
+/// Number of shape records written so far.
+@inline(always)
+pub fn ShpWriter.record_count(w: ShpWriter) -> u64 {
+    (w.next_rec_num - 1i32).to_u64()
+}
+
+/// Patch both `.shp` and `.shx` 100-byte headers and return both finalized byte vectors.
+pub fn ShpWriter.finish(move w: ShpWriter) -> ShpOutput {
+    let shx_words: i32 = (w.shx.len() / 2u64).to_i32()
+    patch_header(mut w.shp, w.shp_words, w.shape_type, w.bbox)
+    patch_header(mut w.shx, shx_words, w.shape_type, w.bbox)
+    let header: ShpHeader = ShpHeader {
+        file_length_words: w.shp_words,
+        version: SHP_VERSION,
+        shape_type: w.shape_type,
+        bbox: w.bbox,
+    }
+    ShpOutput {
+        shp: std.bytes.Bytes.into_vec(move w.shp),
+        shx: std.bytes.Bytes.into_vec(move w.shx),
+        header,
+    }
+}

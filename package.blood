@@ -1,0 +1,12 @@
+/// Pure Blood reader and writer for ESRI Shapefile (`.shp` + `.shx` spatial index)
+/// and dBASE III/IV (`.dbf`) attribute tables.
+/// Supports all 14 official ESRI 2D/M/Z/MultiPatch shape types, signed-area polygon ring
+/// classification, O(1) `.shx` random access, and full dBASE III/IV field codecs.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "shapefile_dbf"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

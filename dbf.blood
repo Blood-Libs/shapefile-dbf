@@ -1,0 +1,865 @@
+/// Pure Blood dBASE III/IV / Visual FoxPro (`.dbf`) attribute table reader and writer.
+///
+/// Supports:
+/// - 32-byte `.dbf` header (version, last update date, record count, header/record lengths, LDID)
+/// - 32-byte field descriptors terminated by `0x0D`
+/// - All standard GIS field types:
+///   `Character ('C')`, `Numeric ('N')`, `Float ('F')`, `Logical ('L')`, `Date ('D')`,
+///   `Integer ('I')`, `Double ('B'/'O')`, `Currency ('Y')`, `DateTime ('T')`
+/// - Active (`0x20`) and deleted (`0x2A`) record flags
+/// - Zero-copy header parsing, O(1) streaming `record_at(i)` and `raw_field_bytes(i, f)`
+/// - Complete `DbfWriter` with exact fixed-width formatting and round-trip fidelity
+namespace shapefile_dbf
+
+// ---------------------------------------------------------------------------
+// DBF constants & header
+// ---------------------------------------------------------------------------
+
+/// Fixed byte size of the main dBASE header.
+pub const DBF_HEADER_SIZE: u64 = 32u64
+/// Fixed byte size of each field descriptor in dBASE III/IV.
+pub const DBF_FIELD_DESC_SIZE: u64 = 32u64
+/// Header terminator byte (`0x0D`, carriage return).
+pub const DBF_HEADER_TERMINATOR: u8 = 0x0Du8
+/// End-of-file marker byte (`0x1A`).
+pub const DBF_EOF_MARKER: u8 = 0x1Au8
+/// Active (non-deleted) record marker (`0x20`, ASCII space).
+pub const DBF_RECORD_ACTIVE: u8 = 0x20u8
+/// Deleted record marker (`0x2A`, ASCII `'*'`).
+pub const DBF_RECORD_DELETED: u8 = 0x2Au8
+
+/// Standard dBASE III+ version byte without memo file (`0x03`).
+pub const DBF_VERSION_DBASE3: u8 = 0x03u8
+/// Visual FoxPro version byte (`0x30`).
+pub const DBF_VERSION_VFP: u8 = 0x30u8
+
+/// Decoded 32-byte dBASE table header (`@derive(Copy)` — zero heap allocations).
+@derive(Copy, Eq, Show)
+pub struct DbfHeader {
+    pub version: u8
+    /// Full 4-digit year (`1900 + raw_byte`).
+    pub update_year: u16
+    pub update_month: u8
+    pub update_day: u8
+    pub num_records: u32
+    pub header_len: u16
+    pub record_len: u16
+    pub incomplete_tx: u8
+    pub encryption_flag: u8
+    pub table_flags: u8
+    pub language_driver: u8
+}
+
+/// Parse the 32-byte `.dbf` header directly from `data` with zero heap allocations.
+pub fn parse_dbf_header(data: [u8]) -> DbfHeader fails { ShapefileError } {
+    if data.len() < DBF_HEADER_SIZE {
+        fail .UnexpectedEof { offset: 0u64, needed: DBF_HEADER_SIZE }
+    }
+    let version: u8 = data[0u64]
+    let update_year: u16 = 1900u16 + data[1u64].to_u16()
+    let update_month: u8 = data[2u64]
+    let update_day: u8 = data[3u64]
+    let num_records: u32 = std.bytes.load_u32_le(data, 4u64)
+    let header_len: u16 = std.bytes.load_u16_le(data, 8u64)
+    let record_len: u16 = std.bytes.load_u16_le(data, 10u64)
+    if header_len < 33u16 || header_len.to_u64() > data.len() {
+        fail .InvalidDbfHeader
+    }
+    if record_len < 1u16 {
+        fail .InvalidDbfRecordLength
+    }
+    DbfHeader {
+        version,
+        update_year,
+        update_month,
+        update_day,
+        num_records,
+        header_len,
+        record_len,
+        incomplete_tx: data[14u64],
+        encryption_flag: data[15u64],
+        table_flags: data[28u64],
+        language_driver: data[29u64],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Field types, descriptors, and values
+// ---------------------------------------------------------------------------
+
+/// Supported dBASE III/IV / Visual FoxPro field types.
+@derive(Copy, Eq, Show)
+pub enum DbfFieldType {
+    /// Fixed-width character string (`'C'`).
+    Character
+    /// ASCII decimal number (`'N'`).
+    Numeric
+    /// ASCII floating-point number (`'F'`).
+    Float
+    /// 1-byte boolean (`'L'`: `T/Y`, `F/N`, `?`).
+    Logical
+    /// 8-byte ASCII `YYYYMMDD` date (`'D'`).
+    Date
+    /// 4-byte little-endian `i32` (`'I'`).
+    Integer
+    /// 8-byte IEEE-754 little-endian `f64` (`'B'` in VFP, `'O'` in dBASE VII).
+    Double
+    /// 8-byte little-endian `i64` scaled by `10,000` (`'Y'`).
+    Currency
+    /// 8-byte Visual FoxPro DateTime: `julian_day: i32 LE` + `millis: i32 LE` (`'T'`).
+    DateTime
+}
+
+/// Decode an ASCII field type byte into a `DbfFieldType`.
+@inline(always)
+pub fn DbfFieldType.from_byte(b: u8) -> DbfFieldType fails { ShapefileError } {
+    match b {
+        67u8 => .Character, // 'C'
+        78u8 => .Numeric,   // 'N'
+        70u8 => .Float,     // 'F'
+        76u8 => .Logical,   // 'L'
+        68u8 => .Date,      // 'D'
+        73u8 => .Integer,   // 'I'
+        66u8 => .Double,    // 'B' (VFP Double)
+        79u8 => .Double,    // 'O' (dBASE VII Double)
+        89u8 => .Currency,  // 'Y'
+        84u8 => .DateTime,  // 'T'
+        _ => fail .InvalidDbfFieldType { code: b },
+    }
+}
+
+/// Encode a `DbfFieldType` to its canonical ASCII wire byte.
+@inline(always)
+pub fn DbfFieldType.to_byte(t: DbfFieldType) -> u8 {
+    match t {
+        .Character => 67u8, // 'C'
+        .Numeric => 78u8,   // 'N'
+        .Float => 70u8,     // 'F'
+        .Logical => 76u8,   // 'L'
+        .Date => 68u8,      // 'D'
+        .Integer => 73u8,   // 'I'
+        .Double => 66u8,    // 'B'
+        .Currency => 89u8,  // 'Y'
+        .DateTime => 84u8,  // 'T'
+    }
+}
+
+/// Calendar date (`YYYYMMDD`) stored in a dBASE `'D'` field.
+@derive(Copy, Eq, Show)
+pub struct DbfDate {
+    pub year: u16
+    pub month: u8
+    pub day: u8
+}
+
+/// Calendar date + time breakdown for `DbfDateTime`.
+@derive(Copy, Eq, Show)
+pub struct DbfCivilDateTime {
+    pub year: i32
+    pub month: u8
+    pub day: u8
+    pub hour: u8
+    pub minute: u8
+    pub second: u8
+    pub millis: u16
+}
+
+/// Visual FoxPro `'T'` DateTime (`julian_day` + `millis` since midnight).
+@derive(Copy, Eq, Show)
+pub struct DbfDateTime {
+    pub julian_day: i32
+    pub millis: i32
+}
+
+/// Convert proleptic Gregorian `(year, month, day, hour, minute, second, ms)` to `DbfDateTime`.
+pub fn DbfDateTime.from_civil(
+    year: i32,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+    ms: u16,
+) -> DbfDateTime {
+    let m: i32 = month.to_i32()
+    let d: i32 = day.to_i32()
+    let a: i32 = (14i32 - m) / 12i32
+    let y: i32 = year + 4800i32 - a
+    let mo: i32 = m + 12i32 * a - 3i32
+    let jdn: i32 = d + (153i32 * mo + 2i32) / 5i32 + 365i32 * y + y / 4i32 - y / 100i32 + y / 400i32 - 32045i32
+    let millis: i32 = ((hour.to_i32() * 3600i32 + minute.to_i32() * 60i32 + second.to_i32()) * 1000i32) + ms.to_i32()
+    DbfDateTime { julian_day: jdn, millis }
+}
+
+/// Convert `DbfDateTime` back to civil Gregorian `(year, month, day, hour, minute, second, millis)`.
+pub fn DbfDateTime.to_civil(dt: DbfDateTime) -> DbfCivilDateTime {
+    let j: i64 = dt.julian_day.to_i64()
+    let f: i64 = j + 1401i64 + (((4i64 * j + 274277i64) / 146097i64) * 3i64) / 4i64 - 38i64
+    let e: i64 = 4i64 * f + 3i64
+    let g: i64 = (e % 1461i64) / 4i64
+    let h: i64 = 5i64 * g + 2i64
+    let day: u8 = ((h % 153i64) / 5i64 + 1i64).to_u8()
+    let month: u8 = (((h / 153i64 + 2i64) % 12i64) + 1i64).to_u8()
+    let year: i32 = ((e / 1461i64) - 4716i64 + (14i64 - month.to_i64()) / 12i64).to_i32()
+    let rem_ms: i32 = if dt.millis < 0i32 { 0i32 } else { dt.millis }
+    let total_sec: i32 = rem_ms / 1000i32
+    let millis: u16 = (rem_ms % 1000i32).to_u16()
+    let hour: u8 = (total_sec / 3600i32).to_u8()
+    let minute: u8 = ((total_sec % 3600i32) / 60i32).to_u8()
+    let second: u8 = (total_sec % 60i32).to_u8()
+    DbfCivilDateTime { year, month, day, hour, minute, second, millis }
+}
+
+/// Decoded dBASE field descriptor (column metadata + precomputed byte offset within each record).
+@derive(Eq, Show)
+pub struct DbfFieldDesc {
+    pub name: str
+    pub field_type: DbfFieldType
+    pub length: u16
+    pub decimal_count: u8
+    /// Byte offset from the start of a record (`>= 1`, after the 1-byte deletion flag).
+    pub offset: u32
+    pub raw_type_byte: u8
+}
+
+/// Typed value of one cell in a `.dbf` record.
+@derive(Eq, Show)
+pub enum DbfValue {
+    Character(str)
+    Numeric(Option<f64>)
+    Float(Option<f64>)
+    Logical(Option<bool>)
+    Date(Option<DbfDate>)
+    Integer(i32)
+    Double(f64)
+    /// Exact fixed-point currency stored as integer ten-thousandths (`raw / 10000.0`).
+    Currency(i64)
+    DateTime(DbfDateTime)
+}
+
+/// Convert a `.dbf` `Currency(raw)` fixed-point ten-thousandths value to `f64`.
+@inline(always)
+pub fn currency_to_f64(raw: i64) -> f64 {
+    raw.to_f64() / 10000.0
+}
+
+/// Decoded row of a `.dbf` table, preserving the deletion flag (`0x20` vs `0x2A`).
+@derive(Eq, Show)
+pub struct DbfRecord {
+    pub deleted: bool
+    pub values: Vec<DbfValue>
+}
+
+// ---------------------------------------------------------------------------
+// DbfReader (schema + streaming O(1) zero-copy field/record access)
+// ---------------------------------------------------------------------------
+
+/// Reader holding a validated `.dbf` schema for O(1) streaming record and field decoding.
+pub struct DbfReader {
+    priv header: DbfHeader
+    priv fields: Vec<DbfFieldDesc>
+}
+
+/// Parse a `.dbf` table header, field descriptors, and validate record storage bounds.
+pub fn DbfReader.parse(data: [u8]) -> DbfReader fails { ShapefileError } {
+    DbfReader.parse_with_limits(data, Limits.default())?
+}
+
+/// Parse a `.dbf` table with explicit safety limits.
+pub fn DbfReader.parse_with_limits(data: [u8], limits: Limits) -> DbfReader fails { ShapefileError } {
+    let header: DbfHeader = parse_dbf_header(data)?
+    if header.num_records.to_u64() > limits.max_records {
+        fail .AllocationLimitExceeded { requested: header.num_records.to_u64(), limit: limits.max_records }
+    }
+    let hlen: u64 = header.header_len.to_u64()
+    let fields: Vec<DbfFieldDesc> = []
+    let pos: u64 = DBF_HEADER_SIZE
+    let rec_offset: u64 = 1u64 // byte 0 is deletion flag
+    let found_term: bool = false
+    while pos < hlen {
+        if data[pos] == DBF_HEADER_TERMINATOR {
+            found_term = true
+            break
+        }
+        if pos + DBF_FIELD_DESC_SIZE > hlen {
+            fail .InvalidDbfHeader
+        }
+        if fields.len() >= limits.max_dbf_fields {
+            fail .AllocationLimitExceeded { requested: fields.len() + 1u64, limit: limits.max_dbf_fields }
+        }
+        // Field name: up to 11 bytes, NUL-terminated
+        let name_end: u64 = 0u64
+        while name_end < 11u64 && data[pos + name_end] != 0u8 {
+            name_end += 1u64
+        }
+        let name_slice: [u8] = data[pos..pos + name_end]
+        let name: str = std.text.from_utf8_slice(name_slice) catch {
+            std.Malformed { at } => fail .MalformedUtf8 { at },
+        }
+        let raw_type: u8 = data[pos + 11u64]
+        let field_type: DbfFieldType = DbfFieldType.from_byte(raw_type)?
+        let flen_byte: u8 = data[pos + 16u64]
+        let dec_count: u8 = data[pos + 17u64]
+        let flen: u16 = flen_byte.to_u16()
+        if flen == 0u16 {
+            fail .InvalidDbfRecordLength
+        }
+        // Validate fixed binary sizes for I / B|O / Y / T
+        match field_type {
+            .Integer => {
+                if flen != 4u16 { fail .InvalidDbfRecordLength }
+            },
+            .Double | .Currency | .DateTime => {
+                if flen != 8u16 { fail .InvalidDbfRecordLength }
+            },
+            .Date => {
+                if flen != 8u16 { fail .InvalidDbfRecordLength }
+            },
+            .Logical => {
+                if flen != 1u16 { fail .InvalidDbfRecordLength }
+            },
+            _ => {},
+        }
+        fields.push(DbfFieldDesc {
+            name,
+            field_type,
+            length: flen,
+            decimal_count: dec_count,
+            offset: rec_offset.to_u32(),
+            raw_type_byte: raw_type,
+        })
+        rec_offset += flen.to_u64()
+        pos += DBF_FIELD_DESC_SIZE
+    }
+    if !found_term {
+        fail .InvalidDbfHeader
+    }
+    if rec_offset > header.record_len.to_u64() {
+        fail .InvalidDbfRecordLength
+    }
+    let total_rec_bytes: u64 = header.num_records.to_u64() * header.record_len.to_u64()
+    if hlen + total_rec_bytes > data.len() {
+        fail .UnexpectedEof { offset: hlen, needed: total_rec_bytes }
+    }
+    DbfReader { header, fields }
+}
+
+/// Return the parsed 32-byte `.dbf` header.
+@inline(always)
+pub fn DbfReader.header(r: DbfReader) -> DbfHeader { r.header }
+
+/// Return the total number of records (active + deleted) declared in the `.dbf` header.
+@inline(always)
+pub fn DbfReader.record_count(r: DbfReader) -> u64 { r.header.num_records.to_u64() }
+
+/// Return the column descriptor slice.
+@inline(always)
+pub fn DbfReader.fields(r: DbfReader) -> [DbfFieldDesc] { r.fields.view_of() }
+
+/// Look up a column index by exact field name.
+pub fn DbfReader.field_index(r: DbfReader, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    let n: u64 = r.fields.len()
+    while i < n {
+        if r.fields[i].name == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+@inline(always)
+priv fn DbfReader.row_start(r: DbfReader, row_idx: u64) -> u64 fails { ShapefileError } {
+    let n: u64 = r.header.num_records.to_u64()
+    if row_idx >= n {
+        fail .IndexOutOfBounds { index: row_idx, count: n }
+    }
+    r.header.header_len.to_u64() + row_idx * r.header.record_len.to_u64()
+}
+
+/// O(1) zero-copy check of whether record `row_idx` is marked deleted (`0x2A`).
+pub fn DbfReader.is_deleted(r: DbfReader, data: [u8], row_idx: u64) -> bool fails { ShapefileError } {
+    let start: u64 = r.row_start(row_idx)?
+    if start >= data.len() {
+        fail .UnexpectedEof { offset: start, needed: 1u64 }
+    }
+    data[start] == DBF_RECORD_DELETED
+}
+
+/// O(1) zero-copy slice of the raw bytes of field `field_idx` in record `row_idx`.
+pub fn DbfReader.raw_field_bytes(
+    r: DbfReader,
+    data: [u8],
+    row_idx: u64,
+    field_idx: u64,
+) -> [u8] from { data } fails { ShapefileError } {
+    let nf: u64 = r.fields.len()
+    if field_idx >= nf {
+        fail .IndexOutOfBounds { index: field_idx, count: nf }
+    }
+    let start: u64 = r.row_start(row_idx)?
+    let f_off: u64 = start + r.fields[field_idx].offset.to_u64()
+    let f_len: u64 = r.fields[field_idx].length.to_u64()
+    if f_off + f_len > data.len() {
+        fail .UnexpectedEof { offset: f_off, needed: f_len }
+    }
+    data[f_off..f_off + f_len]
+}
+
+priv fn trim_dbf_text(raw: [u8]) -> [u8] from { raw } {
+    let end: u64 = raw.len()
+    while end > 0u64 {
+        let b: u8 = raw[end - 1u64]
+        if b == 32u8 || b == 0u8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    raw[0u64..end]
+}
+
+priv fn trim_dbf_num(raw: [u8]) -> [u8] from { raw } {
+    let start: u64 = 0u64
+    let end: u64 = raw.len()
+    while start < end {
+        let b: u8 = raw[start]
+        if b == 32u8 || b == 0u8 {
+            start += 1u64
+        } else {
+            break
+        }
+    }
+    while end > start {
+        let b: u8 = raw[end - 1u64]
+        if b == 32u8 || b == 0u8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    raw[start..end]
+}
+
+priv fn parse_ascii_digits_u16(b: [u8], off: u64, count: u64) -> u16 fails { ShapefileError } {
+    let acc: u16 = 0u16
+    let i: u64 = 0u64
+    while i < count {
+        let ch: u8 = b[off + i]
+        if ch < 48u8 || ch > 57u8 {
+            fail .InvalidDbfFieldValue
+        }
+        acc = acc * 10u16 + (ch - 48u8).to_u16()
+        i += 1u64
+    }
+    acc
+}
+
+priv fn decode_dbf_cell(raw: [u8], ft: DbfFieldType) -> DbfValue fails { ShapefileError } {
+    match ft {
+        .Character => {
+            let trimmed: [u8] = trim_dbf_text(raw)
+            let s: str = std.text.from_utf8_slice(trimmed) catch {
+                std.Malformed { at } => fail .MalformedUtf8 { at },
+            }
+            .Character(s)
+        },
+        .Numeric | .Float => {
+            let trimmed: [u8] = trim_dbf_num(raw)
+            let parsed: Option<f64> = if trimmed.is_empty() || trimmed[0u64] == 42u8 {
+                .None
+            } else {
+                let s: str = std.text.from_utf8_slice(trimmed) catch {
+                    std.Malformed { at } => fail .MalformedUtf8 { at },
+                }
+                let v: f64 = std.num.parse_f64(s) catch {
+                    _ => fail .InvalidDbfFieldValue,
+                }
+                .Some(v)
+            }
+            match ft {
+                .Numeric => .Numeric(parsed),
+                _ => .Float(parsed),
+            }
+        },
+        .Logical => {
+            let b: u8 = raw[0u64]
+            if b == 84u8 || b == 116u8 || b == 89u8 || b == 121u8 {
+                .Logical(.Some(true))
+            } else if b == 70u8 || b == 102u8 || b == 78u8 || b == 110u8 {
+                .Logical(.Some(false))
+            } else if b == 63u8 || b == 32u8 || b == 0u8 {
+                .Logical(.None)
+            } else {
+                fail .InvalidDbfFieldValue
+            }
+        },
+        .Date => {
+            let trimmed: [u8] = trim_dbf_num(raw)
+            if trimmed.is_empty() {
+                return .Date(.None)
+            }
+            if raw.len() != 8u64 {
+                fail .InvalidDbfFieldValue
+            }
+            let year: u16 = parse_ascii_digits_u16(raw, 0u64, 4u64)?
+            let month: u8 = parse_ascii_digits_u16(raw, 4u64, 2u64)?.to_u8()
+            let day: u8 = parse_ascii_digits_u16(raw, 6u64, 2u64)?.to_u8()
+            if year == 0u16 && month == 0u8 && day == 0u8 {
+                return .Date(.None)
+            }
+            if month < 1u8 || month > 12u8 || day < 1u8 || day > 31u8 {
+                fail .InvalidDbfFieldValue
+            }
+            .Date(.Some(DbfDate { year, month, day }))
+        },
+        .Integer => {
+            .Integer(std.bytes.load_i32_le(raw, 0u64))
+        },
+        .Double => {
+            .Double(std.f64.from_bits(std.bytes.load_u64_le(raw, 0u64)))
+        },
+        .Currency => {
+            .Currency(std.bytes.load_i64_le(raw, 0u64))
+        },
+        .DateTime => {
+            let jdn: i32 = std.bytes.load_i32_le(raw, 0u64)
+            let millis: i32 = std.bytes.load_i32_le(raw, 4u64)
+            .DateTime(DbfDateTime { julian_day: jdn, millis })
+        },
+    }
+}
+
+/// Decode a single field `(row_idx, field_idx)` on demand.
+pub fn DbfReader.read_field(
+    r: DbfReader,
+    data: [u8],
+    row_idx: u64,
+    field_idx: u64,
+) -> DbfValue fails { ShapefileError } {
+    let raw: [u8] = r.raw_field_bytes(data, row_idx, field_idx)?
+    decode_dbf_cell(raw, r.fields[field_idx].field_type)?
+}
+
+/// Decode one complete record (0-based `row_idx`) from `data`.
+pub fn DbfReader.record_at(r: DbfReader, data: [u8], row_idx: u64) -> DbfRecord fails { ShapefileError } {
+    let start: u64 = r.row_start(row_idx)?
+    if start + r.header.record_len.to_u64() > data.len() {
+        fail .UnexpectedEof { offset: start, needed: r.header.record_len.to_u64() }
+    }
+    let deleted: bool = data[start] == DBF_RECORD_DELETED
+    let nf: u64 = r.fields.len()
+    let values: Vec<DbfValue> = Vec.with_capacity<DbfValue>(nf)
+    let f: u64 = 0u64
+    while f < nf {
+        let f_off: u64 = start + r.fields[f].offset.to_u64()
+        let f_len: u64 = r.fields[f].length.to_u64()
+        let cell: DbfValue = decode_dbf_cell(data[f_off..f_off + f_len], r.fields[f].field_type)?
+        values.push(move cell)
+        f += 1u64
+    }
+    DbfRecord { deleted, values }
+}
+
+/// Decode all records in `data` (`include_deleted = false` skips rows flagged `0x2A`).
+pub fn DbfReader.read_all(r: DbfReader, data: [u8], include_deleted: bool) -> Vec<DbfRecord> fails { ShapefileError } {
+    let n: u64 = r.record_count()
+    let out: Vec<DbfRecord> = Vec.with_capacity<DbfRecord>(n)
+    let i: u64 = 0u64
+    while i < n {
+        if include_deleted || !r.is_deleted(data, i)? {
+            out.push(r.record_at(data, i)?)
+        }
+        i += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// DbfWriter (schema builder + streaming fixed-width record writer)
+// ---------------------------------------------------------------------------
+
+/// Writer producing standards-compliant dBASE III/IV / VFP `.dbf` byte buffers.
+pub struct DbfWriter {
+    priv version: u8
+    priv update_year: u16
+    priv update_month: u8
+    priv update_day: u8
+    priv language_driver: u8
+    priv fields: Vec<DbfFieldDesc>
+    priv record_len: u16
+    priv num_records: u32
+    priv rows: std.bytes.Bytes
+}
+
+/// Create a new `DbfWriter` (dBASE III+ `0x03`, UTF-8/ANSI LDID `0x57`).
+pub fn DbfWriter.new() -> DbfWriter {
+    DbfWriter.with_meta(DBF_VERSION_DBASE3, 2026u16, 1u8, 1u8, 0x57u8)
+}
+
+/// Create a `DbfWriter` with explicit version, update date, and language driver ID.
+pub fn DbfWriter.with_meta(
+    version: u8,
+    update_year: u16,
+    update_month: u8,
+    update_day: u8,
+    language_driver: u8,
+) -> DbfWriter {
+    DbfWriter {
+        version,
+        update_year,
+        update_month,
+        update_day,
+        language_driver,
+        fields: [],
+        record_len: 1u16, // 1-byte deletion flag
+        num_records: 0u32,
+        rows: std.bytes.Bytes.new(),
+    }
+}
+
+/// Add a column definition to the `.dbf` schema (must be called before writing records).
+pub fn DbfWriter.add_field(
+    mut w: DbfWriter,
+    name: str,
+    field_type: DbfFieldType,
+    length: u8,
+    decimal_count: u8,
+) fails { ShapefileError } {
+    if w.num_records > 0u32 {
+        fail .InvalidDbfHeader
+    }
+    let name_len: u64 = name.len()
+    if name_len == 0u64 || name_len > 11u64 {
+        fail .InvalidDbfFieldName
+    }
+    let effective_len: u8 = match field_type {
+        .Integer => 4u8,
+        .Double | .Currency | .DateTime | .Date => 8u8,
+        .Logical => 1u8,
+        _ => length,
+    }
+    if effective_len == 0u8 {
+        fail .InvalidDbfRecordLength
+    }
+    let new_rec_len: u64 = w.record_len.to_u64() + effective_len.to_u64()
+    if new_rec_len > 65535u64 {
+        fail .InvalidDbfRecordLength
+    }
+    let off: u32 = w.record_len.to_u32()
+    w.fields.push(DbfFieldDesc {
+        name: name.clone(),
+        field_type,
+        length: effective_len.to_u16(),
+        decimal_count,
+        offset: off,
+        raw_type_byte: field_type.to_byte(),
+    })
+    w.record_len = new_rec_len.to_u16()
+}
+
+priv fn push_spaces(mut buf: std.bytes.Bytes, count: u64) {
+    let i: u64 = 0u64
+    while i < count {
+        buf.push_byte(32u8)
+        i += 1u64
+    }
+}
+
+priv fn push_zeros_u8(mut buf: std.bytes.Bytes, count: u64) {
+    let i: u64 = 0u64
+    while i < count {
+        buf.push_byte(0u8)
+        i += 1u64
+    }
+}
+
+priv fn push_fixed_u16(mut buf: std.bytes.Bytes, v: u16, digits: u64) {
+    let tmp: Vec<u8> = Vec.filled<u8>(digits, 48u8)
+    let cur: u16 = v
+    let i: u64 = digits
+    while i > 0u64 {
+        i -= 1u64
+        tmp[i] = 48u8 + (cur % 10u16).to_u8()
+        cur = cur / 10u16
+    }
+    buf.push_bytes(tmp.view_of())
+}
+
+/// Format a finite `f64` into right-aligned fixed-point ASCII of exact `width` bytes.
+priv fn write_fixed_f64(mut buf: std.bytes.Bytes, val: f64, width: u64, decimals: u8) fails { ShapefileError } {
+    if !std.f64.is_finite(val) {
+        fail .InvalidDbfFieldValue
+    }
+    let neg: bool = val < 0.0
+    let abs_v: f64 = if neg { -val } else { val }
+    let dec: u64 = decimals.to_u64()
+    if dec > 15u64 {
+        fail .InvalidDbfFieldValue
+    }
+    let scale: f64 = 1.0
+    let d: u64 = 0u64
+    while d < dec {
+        scale = scale * 10.0
+        d += 1u64
+    }
+    let scaled_f: f64 = abs_v * scale + 0.5
+    if scaled_f > 9007199254740991.0 {
+        fail .InvalidDbfFieldValue
+    }
+    let scaled: u64 = scaled_f.to_u64()
+    let scale_u64: u64 = scale.to_u64()
+    let int_part: u64 = scaled / scale_u64
+    let frac_part: u64 = scaled % scale_u64
+
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(width)
+    if neg && scaled > 0u64 {
+        tmp.push_byte(45u8) // '-'
+    }
+    tmp.push_u64(int_part)
+    if dec > 0u64 {
+        tmp.push_byte(46u8) // '.'
+        let frac_buf: Vec<u8> = Vec.filled<u8>(dec, 48u8)
+        let f_cur: u64 = frac_part
+        let k: u64 = dec
+        while k > 0u64 {
+            k -= 1u64
+            frac_buf[k] = 48u8 + (f_cur % 10u64).to_u8()
+            f_cur = f_cur / 10u64
+        }
+        tmp.push_bytes(frac_buf.view_of())
+    }
+    let formatted_len: u64 = tmp.len()
+    if formatted_len > width {
+        fail .InvalidDbfFieldValue
+    }
+    push_spaces(mut buf, width - formatted_len)
+    buf.push_bytes(tmp.view_of())
+}
+
+priv fn write_dbf_row_internal(
+    mut w: DbfWriter,
+    values: [DbfValue],
+    deleted: bool,
+) fails { ShapefileError } {
+    let nf: u64 = w.fields.len()
+    if values.len() != nf {
+        fail .DbfFieldCountMismatch { expected: nf, got: values.len() }
+    }
+    w.rows.push_byte(if deleted { DBF_RECORD_DELETED } else { DBF_RECORD_ACTIVE })
+    let i: u64 = 0u64
+    while i < nf {
+        let flen: u64 = w.fields[i].length.to_u64()
+        let fdec: u8 = w.fields[i].decimal_count
+        let ftype: DbfFieldType = w.fields[i].field_type
+        match values[i] {
+            .Character(s) => {
+                if ftype != .Character { fail .InvalidDbfFieldValue }
+                let take_len: u64 = if s.len() <= flen { s.len() } else { s.floor_char_boundary(flen) }
+                let sub: view str = s[0u64..take_len]
+                w.rows.push_str(sub)
+                push_spaces(mut w.rows, flen - take_len)
+            },
+            .Numeric(opt) => {
+                if ftype != .Numeric && ftype != .Float { fail .InvalidDbfFieldValue }
+                match opt {
+                    .Some(v) => write_fixed_f64(mut w.rows, v, flen, fdec)?,
+                    .None => push_spaces(mut w.rows, flen),
+                }
+            },
+            .Float(opt) => {
+                if ftype != .Float && ftype != .Numeric { fail .InvalidDbfFieldValue }
+                match opt {
+                    .Some(v) => write_fixed_f64(mut w.rows, v, flen, fdec)?,
+                    .None => push_spaces(mut w.rows, flen),
+                }
+            },
+            .Logical(opt) => {
+                if ftype != .Logical { fail .InvalidDbfFieldValue }
+                let ch: u8 = match opt {
+                    .Some(true) => 84u8,  // 'T'
+                    .Some(false) => 70u8, // 'F'
+                    .None => 63u8,        // '?'
+                }
+                w.rows.push_byte(ch)
+            },
+            .Date(opt) => {
+                if ftype != .Date { fail .InvalidDbfFieldValue }
+                match opt {
+                    .Some(dt) => {
+                        push_fixed_u16(mut w.rows, dt.year, 4u64)
+                        push_fixed_u16(mut w.rows, dt.month.to_u16(), 2u64)
+                        push_fixed_u16(mut w.rows, dt.day.to_u16(), 2u64)
+                    },
+                    .None => push_spaces(mut w.rows, 8u64),
+                }
+            },
+            .Integer(v) => {
+                if ftype != .Integer { fail .InvalidDbfFieldValue }
+                w.rows.push_u32_le(v.to_u32())
+            },
+            .Double(v) => {
+                if ftype != .Double { fail .InvalidDbfFieldValue }
+                w.rows.push_u64_le(std.f64.to_bits(v))
+            },
+            .Currency(raw) => {
+                if ftype != .Currency { fail .InvalidDbfFieldValue }
+                w.rows.push_u64_le(raw.to_u64())
+            },
+            .DateTime(dt) => {
+                if ftype != .DateTime { fail .InvalidDbfFieldValue }
+                w.rows.push_u32_le(dt.julian_day.to_u32())
+                w.rows.push_u32_le(dt.millis.to_u32())
+            },
+        }
+        i += 1u64
+    }
+    w.num_records += 1u32
+}
+
+/// Append an active (`0x20`) record row.
+pub fn DbfWriter.write_record(mut w: DbfWriter, values: [DbfValue]) fails { ShapefileError } {
+    write_dbf_row_internal(mut w, values, false)?
+}
+
+/// Append a deleted (`0x2A`) record row.
+pub fn DbfWriter.write_deleted_record(mut w: DbfWriter, values: [DbfValue]) fails { ShapefileError } {
+    write_dbf_row_internal(mut w, values, true)?
+}
+
+/// Serialize header, field descriptors, `0x0D` terminator, record payload, and `0x1A` EOF marker.
+pub fn DbfWriter.finish(move w: DbfWriter) -> Vec<u8> {
+    let nf: u64 = w.fields.len()
+    let header_len: u16 = (DBF_HEADER_SIZE + nf * DBF_FIELD_DESC_SIZE + 1u64).to_u16()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(header_len.to_u64() + w.rows.len() + 1u64)
+    // 32-byte header
+    out.push_byte(w.version)
+    let yr_byte: u8 = if w.update_year >= 1900u16 { (w.update_year - 1900u16).to_u8() } else { 0u8 }
+    out.push_byte(yr_byte)
+    out.push_byte(w.update_month)
+    out.push_byte(w.update_day)
+    out.push_u32_le(w.num_records)
+    out.push_u16_le(header_len)
+    out.push_u16_le(w.record_len)
+    push_zeros_u8(mut out, 17u64) // bytes 12..28
+    out.push_byte(w.language_driver)
+    push_zeros_u8(mut out, 2u64) // bytes 30..31
+    // 32-byte field descriptors
+    let i: u64 = 0u64
+    while i < nf {
+        let name: view str = w.fields[i].name
+        out.push_str(name)
+        push_zeros_u8(mut out, 11u64 - name.len())
+        out.push_byte(w.fields[i].raw_type_byte)
+        out.push_u32_le(w.fields[i].offset)
+        out.push_byte(w.fields[i].length.to_u8())
+        out.push_byte(w.fields[i].decimal_count)
+        push_zeros_u8(mut out, 14u64)
+        i += 1u64
+    }
+    out.push_byte(DBF_HEADER_TERMINATOR)
+    out.push_bytes(w.rows.view_of())
+    out.push_byte(DBF_EOF_MARKER)
+    std.bytes.Bytes.into_vec(move out)
+}

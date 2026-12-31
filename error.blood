@@ -1,0 +1,50 @@
+/// Error taxonomy for ESRI Shapefile (`.shp`/`.shx`) and dBASE III/IV (`.dbf`) codecs.
+///
+/// All error values are `@derive(Copy, Eq, Show)` with zero heap allocations so zero-copy
+/// readers and `@budget(max_heap_allocs: 0)` tests remain allocation-free even on failures.
+namespace shapefile_dbf
+
+/// All recoverable failure modes across `.shp`, `.shx`, `.dbf`, and bundle operations.
+@derive(Copy, Eq, Show)
+pub enum ShapefileError {
+    /// Input buffer ended before the required bytes were available.
+    UnexpectedEof { pub offset: u64, pub needed: u64 }
+    /// Main header file code did not equal `9994` (`0x0000270A` big-endian).
+    InvalidFileCode { pub code: i32 }
+    /// Main header version did not equal `1000`.
+    InvalidVersion { pub version: i32 }
+    /// Shape type code is not one of the 14 official ESRI `ShapeType` values.
+    InvalidShapeType { pub code: i32 }
+    /// MultiPatch part type code is not in `0..=5`.
+    InvalidPatchType { pub code: i32 }
+    /// Record shape type did not match the requested or writer shape type.
+    MismatchShapeType { pub expected: ShapeType, pub actual: ShapeType }
+    /// Declared file length, record length, or count is negative, overflowing, or inconsistent.
+    InvalidRecordSize
+    /// Declared record number is invalid (`<= 0`).
+    InvalidRecordNumber { pub record_number: i32 }
+    /// Part index array is negative, non-monotonic, or exceeds `num_points`.
+    InvalidPartIndex
+    /// Declared count would exceed configured allocation or element-count safety limits.
+    AllocationLimitExceeded { pub requested: u64, pub limit: u64 }
+    /// `.shx` header file length is not `50 + 4 * N` words or disagrees with input length.
+    InvalidShxHeader
+    /// Requested record or field index is out of bounds.
+    IndexOutOfBounds { pub index: u64, pub count: u64 }
+    /// `.dbf` header length, terminator (`0x0D`), or structure is invalid.
+    InvalidDbfHeader
+    /// Unrecognized `.dbf` field type byte.
+    InvalidDbfFieldType { pub code: u8 }
+    /// `.dbf` field value could not be parsed or does not match the column schema.
+    InvalidDbfFieldValue
+    /// `.dbf` record length is too small for its declared fields or exceeds limits.
+    InvalidDbfRecordLength
+    /// `.dbf` field count mismatch during writing.
+    DbfFieldCountMismatch { pub expected: u64, pub got: u64 }
+    /// `.dbf` field name is empty or exceeds 11 ASCII bytes.
+    InvalidDbfFieldName
+    /// `.shp` / `.shx` and `.dbf` record counts do not agree.
+    RecordCountMismatch { pub shapes: u64, pub records: u64 }
+    /// UTF-8 decoding failed for a text field.
+    MalformedUtf8 { pub at: u64 }
+}

@@ -1,0 +1,713 @@
+/// Comprehensive tests for ESRI `.shp` and `.shx` codecs:
+/// - Upstream byte-for-byte golden fixtures (`point.shp`, `point.shx`, `line.shp`, `line.shx`)
+/// - Round-trip across all 14 official ESRI `ShapeType`s (2D, M, Z, MultiPatch)
+/// - Polygon signed-area orientation, ring normalization, and point-in-polygon tests
+/// - `.shx` O(1) random access & consistency checks
+/// - Anti-DoS / corruption / truncation regression suite
+/// - `@budget(max_heap_allocs: 0)` verification for header, `.shx`, `Point*`, and `ShpRecordRef`
+namespace shapefile_dbf
+
+priv fn hex_to_bytes(hex: str) -> Vec<u8> {
+    let v: Vec<u8> = []
+    let _ = v.push_hex_decoded(hex) ?? 0u64
+    v
+}
+
+priv fn f64_bits_eq(a: f64, b: f64) -> bool {
+    std.f64.to_bits(a) == std.f64.to_bits(b)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Upstream golden byte-for-byte parity tests (ESRI / shapefile-rs)
+// ---------------------------------------------------------------------------
+
+test "golden_upstream_point_shp_and_shx_byte_exact" {
+    let want_shp: Vec<u8> = hex_to_bytes("0000270a000000000000000000000000000000000000000000000040e8030000010000000000000000805e4000000000008042400000000000805e4000000000008042400000000000000000000000000000000000000000000000000000000000000000000000010000000a010000000000000000805e400000000000804240")
+    let want_shx: Vec<u8> = hex_to_bytes("0000270a000000000000000000000000000000000000000000000036e8030000010000000000000000805e4000000000008042400000000000805e4000000000008042400000000000000000000000000000000000000000000000000000000000000000000000320000000a")
+
+    let hdr: ShpHeader = parse_shp_header(want_shp.view_of())?
+    assert hdr.file_length_words == 64i32
+    assert hdr.version == 1000i32
+    assert hdr.shape_type == .Point
+    assert hdr.bbox.xmin == 122.0 && hdr.bbox.ymin == 37.0
+    assert hdr.bbox.xmax == 122.0 && hdr.bbox.ymax == 37.0
+
+    let shapes: Vec<Shape> = read_all_shapes(want_shp.view_of())?
+    assert shapes.len() == 1u64
+    assert shapes[0u64] == .Point(Point.new(122.0, 37.0))
+
+    let shx: ShxIndex = ShxIndex.parse(want_shx.view_of())?
+    assert shx.len() == 1u64
+    let ent: ShxEntry = shx.entry(0u64)?
+    assert ent.offset_words == 50u32 && ent.content_length_words == 10u32
+    assert read_shape_at(want_shp.view_of(), want_shx.view_of(), 0u64)? == .Point(Point.new(122.0, 37.0))
+
+    // Re-encode with ShpWriter and assert 100% byte-for-byte identity
+    let w: ShpWriter = ShpWriter.new(.Point)
+    w.write_shape(.Point(Point.new(122.0, 37.0)))?
+    let out: ShpOutput = w.finish()
+    assert std.bytes.eq(out.shp.view_of(), want_shp.view_of())
+    assert std.bytes.eq(out.shx.view_of(), want_shx.view_of())
+}
+
+test "golden_upstream_line_shp_and_shx_byte_exact" {
+    let want_shp: Vec<u8> = hex_to_bytes("0000270a000000000000000000000000000000000000000000000088e803000003000000000000000000f03f000000000000f03f000000000000144000000000000018400000000000000000000000000000000000000000000000000000000000000000000000010000005203000000000000000000f03f000000000000f03f0000000000001440000000000000184002000000070000000000000005000000000000000000f03f0000000000001440000000000000144000000000000014400000000000001440000000000000f03f00000000000008400000000000000840000000000000f03f000000000000f03f0000000000000840000000000000004000000000000000400000000000001840")
+    let want_shx: Vec<u8> = hex_to_bytes("0000270a000000000000000000000000000000000000000000000036e803000003000000000000000000f03f000000000000f03f0000000000001440000000000000184000000000000000000000000000000000000000000000000000000000000000000000003200000052")
+
+    let hdr: ShpHeader = parse_shp_header(want_shp.view_of())?
+    assert hdr.file_length_words == 136i32
+    assert hdr.shape_type == .PolyLine
+    assert hdr.bbox.xmin == 1.0 && hdr.bbox.ymin == 1.0 && hdr.bbox.xmax == 5.0 && hdr.bbox.ymax == 6.0
+
+    let shapes: Vec<Shape> = read_all_shapes(want_shp.view_of())?
+    assert shapes.len() == 1u64
+    match shapes[0u64] {
+        .PolyLine(pl) => {
+            assert pl.part_count() == 2u64
+            let p0: [Point] = pl.part_points(0u64)?
+            let p1: [Point] = pl.part_points(1u64)?
+            assert p0.len() == 5u64 && p1.len() == 2u64
+            assert p0[0u64] == Point.new(1.0, 5.0)
+            assert p0[4u64] == Point.new(1.0, 1.0)
+            assert p1[0u64] == Point.new(3.0, 2.0)
+            assert p1[1u64] == Point.new(2.0, 6.0)
+        },
+        _ => assert false,
+    }
+
+    // Re-encode and confirm byte-for-byte identity on both .shp and .shx
+    let pl: PolyLine = PolyLine.from_parts(
+        [0u32, 5u32],
+        [
+            Point.new(1.0, 5.0),
+            Point.new(5.0, 5.0),
+            Point.new(5.0, 1.0),
+            Point.new(3.0, 3.0),
+            Point.new(1.0, 1.0),
+            Point.new(3.0, 2.0),
+            Point.new(2.0, 6.0),
+        ],
+    )
+    let w: ShpWriter = ShpWriter.new(.PolyLine)
+    w.write_shape(.PolyLine(move pl))?
+    let out: ShpOutput = w.finish()
+    assert std.bytes.eq(out.shp.view_of(), want_shp.view_of())
+    assert std.bytes.eq(out.shx.view_of(), want_shx.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 2. Round-trip tests across all 14 official ESRI ShapeTypes
+// ---------------------------------------------------------------------------
+
+test "roundtrip_null_and_point_variants_2d_m_z" {
+    // Pure NullShape file
+    let wn: ShpWriter = ShpWriter.new(.NullShape)
+    wn.write_shape(.NullShape)?
+    wn.write_shape(.NullShape)?
+    let outn: ShpOutput = wn.finish()
+    assert outn.header.shape_type == .NullShape
+    let rn: Vec<Shape> = read_all_shapes(outn.shp.view_of())?
+    assert rn.len() == 2u64
+    assert rn[0u64] == .NullShape && rn[1u64] == .NullShape
+
+    // Point with embedded NullShape (allowed by ESRI 1998 spec)
+    let wp: ShpWriter = ShpWriter.new(.Point)
+    wp.write_shape(.Point(Point.new(-46.633, -23.550)))?
+    wp.write_shape(.NullShape)?
+    wp.write_shape(.Point(Point.new(139.691, 35.689)))?
+    let outp: ShpOutput = wp.finish()
+    assert outp.header.bbox.xmin == -46.633 && outp.header.bbox.xmax == 139.691
+    let sp: Vec<Shape> = read_all_shapes(outp.shp.view_of())?
+    assert sp.len() == 3u64
+    assert sp[0u64] == .Point(Point.new(-46.633, -23.550))
+    assert sp[1u64] == .NullShape
+    assert sp[2u64] == .Point(Point.new(139.691, 35.689))
+    assert read_shape_at(outp.shp.view_of(), outp.shx.view_of(), 2u64)? == .Point(Point.new(139.691, 35.689))
+
+    // PointM
+    let wpm: ShpWriter = ShpWriter.new(.PointM)
+    wpm.write_shape(.PointM(PointM.new(10.0, 20.0, 1.5)))?
+    wpm.write_shape(.PointM(PointM.new(30.0, 40.0, NO_DATA)))?
+    let outpm: ShpOutput = wpm.finish()
+    assert outpm.header.bbox.mmin == 1.5 && outpm.header.bbox.mmax == 1.5
+    let spm: Vec<Shape> = read_all_shapes(outpm.shp.view_of())?
+    assert spm.len() == 2u64
+    assert spm[0u64] == .PointM(PointM.new(10.0, 20.0, 1.5))
+    assert spm[1u64] == .PointM(PointM.new(30.0, 40.0, NO_DATA))
+
+    // PointZ (32B with M)
+    let wpz: ShpWriter = ShpWriter.new(.PointZ)
+    wpz.write_shape(.PointZ(PointZ.new(1.25, -2.5, 100.0, 7.5)))?
+    wpz.write_shape(.PointZ(PointZ.new(-5.0, 8.0, 250.5, 12.25)))?
+    let outpz: ShpOutput = wpz.finish()
+    assert outpz.header.bbox.zmin == 100.0 && outpz.header.bbox.zmax == 250.5
+    assert outpz.header.bbox.mmin == 7.5 && outpz.header.bbox.mmax == 12.25
+    let spz: Vec<Shape> = read_all_shapes(outpz.shp.view_of())?
+    assert spz.len() == 2u64
+    assert spz[0u64] == .PointZ(PointZ.new(1.25, -2.5, 100.0, 7.5))
+    assert spz[1u64] == .PointZ(PointZ.new(-5.0, 8.0, 250.5, 12.25))
+}
+
+test "pointz_without_optional_m_defaults_to_no_data" {
+    // Construct a PointZ record with 28-byte content (4B type + 24B XYZ, omitting M)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_u32_be(SHP_FILE_CODE.to_u32())
+    let i: u64 = 0u64
+    while i < 5u64 { buf.push_u32_be(0u32); i += 1u64 }
+    buf.push_u32_be(68u32) // 50 header words + 4 rec header words + 14 content words
+    buf.push_u32_le(1000u32)
+    buf.push_u32_le(11u32) // PointZ
+    let j: u64 = 0u64
+    while j < 8u64 { buf.push_u64_le(0u64); j += 1u64 }
+    buf.push_u32_be(1u32)
+    buf.push_u32_be(14u32) // 28 bytes
+    buf.push_u32_le(11u32)
+    buf.push_u64_le(std.f64.to_bits(1.5))
+    buf.push_u64_le(std.f64.to_bits(2.5))
+    buf.push_u64_le(std.f64.to_bits(3.5))
+
+    let r: ShpReader = ShpReader.new(buf.view_of())?
+    let p: PointZ = r.next_point_z()? ?? PointZ.new(0.0, 0.0, 0.0, 0.0)
+    assert p.x == 1.5 && p.y == 2.5 && p.z == 3.5 && f64_bits_eq(p.m, NO_DATA)
+    assert is_no_data(p.m)
+}
+
+test "roundtrip_multipoint_2d_m_z" {
+    // MultiPoint
+    let mp: MultiPoint = MultiPoint.from_points([Point.new(1.0, 2.0), Point.new(-3.0, 4.5), Point.new(8.0, -1.0)])
+    let w1: ShpWriter = ShpWriter.new(.MultiPoint)
+    w1.write_shape(.MultiPoint(move mp))?
+    let o1: ShpOutput = w1.finish()
+    let s1: Vec<Shape> = read_all_shapes(o1.shp.view_of())?
+    assert s1.len() == 1u64
+    match s1[0u64] {
+        .MultiPoint(g) => {
+            assert g.points.len() == 3u64
+            assert g.bbox == BBox2D { xmin: -3.0, ymin: -1.0, xmax: 8.0, ymax: 4.5 }
+            assert g.points[1u64] == Point.new(-3.0, 4.5)
+        },
+        _ => assert false,
+    }
+
+    // MultiPointM (with NO_DATA clamping check)
+    let mpm: MultiPointM = MultiPointM.from_points([
+        PointM.new(0.0, 0.0, 5.0),
+        PointM.new(4.0, 3.0, -1.0e100),
+        PointM.new(8.0, 6.0, 15.0),
+    ])
+    let w2: ShpWriter = ShpWriter.new(.MultiPointM)
+    w2.write_shape(.MultiPointM(move mpm))?
+    let o2: ShpOutput = w2.finish()
+    let s2: Vec<Shape> = read_all_shapes(o2.shp.view_of())?
+    match s2[0u64] {
+        .MultiPointM(g) => {
+            assert g.has_m
+            assert g.mmin == 5.0 && g.mmax == 15.0
+            assert g.points[0u64].m == 5.0
+            assert f64_bits_eq(g.points[1u64].m, NO_DATA)
+            assert g.points[2u64].m == 15.0
+        },
+        _ => assert false,
+    }
+
+    // MultiPointZ
+    let mpz: MultiPointZ = MultiPointZ.from_points([
+        PointZ.new(1.0, 2.0, 10.0, 100.0),
+        PointZ.new(5.0, 6.0, 30.0, 200.0),
+    ])
+    let w3: ShpWriter = ShpWriter.new(.MultiPointZ)
+    w3.write_shape(.MultiPointZ(move mpz))?
+    let o3: ShpOutput = w3.finish()
+    let s3: Vec<Shape> = read_all_shapes(o3.shp.view_of())?
+    match s3[0u64] {
+        .MultiPointZ(g) => {
+            assert g.has_m
+            assert g.bbox.zmin == 10.0 && g.bbox.zmax == 30.0
+            assert g.bbox.mmin == 100.0 && g.bbox.mmax == 200.0
+            assert g.points[1u64] == PointZ.new(5.0, 6.0, 30.0, 200.0)
+        },
+        _ => assert false,
+    }
+}
+
+test "roundtrip_polyline_2d_m_z" {
+    let plm: PolyLineM = PolyLineM.from_parts(
+        [0u32, 3u32],
+        [
+            PointM.new(0.0, 0.0, 0.0),
+            PointM.new(5.0, 0.0, 5.0),
+            PointM.new(5.0, 5.0, 10.0),
+            PointM.new(10.0, 10.0, 20.0),
+            PointM.new(12.0, 15.0, 25.0),
+        ],
+    )
+    let wm: ShpWriter = ShpWriter.new(.PolyLineM)
+    wm.write_shape(.PolyLineM(move plm))?
+    let om: ShpOutput = wm.finish()
+    let sm: Vec<Shape> = read_all_shapes(om.shp.view_of())?
+    match sm[0u64] {
+        .PolyLineM(g) => {
+            assert g.part_count() == 2u64
+            assert g.part_points(0u64)?.len() == 3u64
+            assert g.part_points(1u64)?.len() == 2u64
+            assert g.mmin == 0.0 && g.mmax == 25.0
+        },
+        _ => assert false,
+    }
+
+    let plz: PolyLineZ = PolyLineZ.from_parts(
+        [0u32, 2u32],
+        [
+            PointZ.new(0.0, 0.0, 10.0, 1.0),
+            PointZ.new(1.0, 1.0, 20.0, 2.0),
+            PointZ.new(2.0, 2.0, 30.0, 3.0),
+            PointZ.new(3.0, 3.0, 40.0, 4.0),
+        ],
+    )
+    let wz: ShpWriter = ShpWriter.new(.PolyLineZ)
+    wz.write_shape(.PolyLineZ(move plz))?
+    let oz: ShpOutput = wz.finish()
+    let sz: Vec<Shape> = read_all_shapes(oz.shp.view_of())?
+    match sz[0u64] {
+        .PolyLineZ(g) => {
+            assert g.part_count() == 2u64
+            assert g.bbox.zmin == 10.0 && g.bbox.zmax == 40.0
+            assert g.part_points(1u64)?[1u64] == PointZ.new(3.0, 3.0, 40.0, 4.0)
+        },
+        _ => assert false,
+    }
+}
+
+test "roundtrip_polygon_2d_m_z_and_ring_orientation" {
+    // Outer square [0..10]x[0..10] (clockwise) + inner hole [2..8]x[2..8] (counter-clockwise)
+    let outer_ccw: Vec<Point> = [
+        Point.new(0.0, 0.0),
+        Point.new(10.0, 0.0),
+        Point.new(10.0, 10.0),
+        Point.new(0.0, 10.0),
+    ]
+    let outer_cw: Vec<Point> = normalize_ring(outer_ccw.view_of(), .Outer)
+    assert outer_cw.len() == 5u64
+    assert is_outer_ring(outer_cw.view_of())
+    assert ring_signed_area(outer_cw.view_of()) == 100.0
+
+    let hole_cw: Vec<Point> = [
+        Point.new(2.0, 2.0),
+        Point.new(2.0, 8.0),
+        Point.new(8.0, 8.0),
+        Point.new(8.0, 2.0),
+    ]
+    let hole_ccw: Vec<Point> = normalize_ring(hole_cw.view_of(), .Inner)
+    assert hole_ccw.len() == 5u64
+    assert !is_outer_ring(hole_ccw.view_of())
+    assert ring_signed_area(hole_ccw.view_of()) == -36.0
+
+    let pts: Vec<Point> = []
+    for p in outer_cw { pts.push(p) }
+    for p in hole_ccw { pts.push(p) }
+    let pg: Polygon = Polygon.from_parts([0u32, 5u32], move pts)
+    assert pg.ring_kind(0u64)? == .Outer
+    assert pg.ring_kind(1u64)? == .Inner
+    // Point-in-polygon: (1, 1) inside outer & outside hole; (5, 5) inside hole; (15, 5) outside
+    assert point_in_polygon(1.0, 1.0, pg)?
+    assert !point_in_polygon(5.0, 5.0, pg)?
+    assert !point_in_polygon(15.0, 5.0, pg)?
+
+    let w: ShpWriter = ShpWriter.new(.Polygon)
+    w.write_shape(.Polygon(move pg))?
+    let o: ShpOutput = w.finish()
+    let read_pg: Shape = read_shape_at(o.shp.view_of(), o.shx.view_of(), 0u64)?
+    match read_pg {
+        .Polygon(g) => {
+            assert g.ring_count() == 2u64
+            assert g.ring_kind(0u64)? == .Outer
+            assert g.ring_kind(1u64)? == .Inner
+            assert point_in_polygon(9.0, 9.0, g)?
+            assert !point_in_polygon(4.0, 4.0, g)?
+        },
+        _ => assert false,
+    }
+
+    // PolygonM + PolygonZ
+    let pgm: PolygonM = PolygonM.from_parts(
+        [0u32],
+        [
+            PointM.new(0.0, 0.0, 1.0),
+            PointM.new(0.0, 4.0, 2.0),
+            PointM.new(4.0, 4.0, 3.0),
+            PointM.new(4.0, 0.0, 4.0),
+            PointM.new(0.0, 0.0, 1.0),
+        ],
+    )
+    let wm: ShpWriter = ShpWriter.new(.PolygonM)
+    wm.write_shape(.PolygonM(move pgm))?
+    let om: ShpOutput = wm.finish()
+    match read_all_shapes(om.shp.view_of())?[0u64] {
+        .PolygonM(g) => {
+            assert g.ring_kind(0u64)? == .Outer
+            assert g.mmin == 1.0 && g.mmax == 4.0
+        },
+        _ => assert false,
+    }
+
+    let pgz: PolygonZ = PolygonZ.from_parts(
+        [0u32],
+        [
+            PointZ.new(0.0, 0.0, 5.0, 10.0),
+            PointZ.new(4.0, 0.0, 6.0, 20.0),
+            PointZ.new(4.0, 4.0, 7.0, 30.0),
+            PointZ.new(0.0, 4.0, 8.0, 40.0),
+            PointZ.new(0.0, 0.0, 5.0, 10.0),
+        ],
+    )
+    let wz: ShpWriter = ShpWriter.new(.PolygonZ)
+    wz.write_shape(.PolygonZ(move pgz))?
+    let oz: ShpOutput = wz.finish()
+    match read_all_shapes(oz.shp.view_of())?[0u64] {
+        .PolygonZ(g) => {
+            assert g.ring_kind(0u64)? == .Inner
+            assert g.bbox.zmin == 5.0 && g.bbox.zmax == 8.0
+            assert g.bbox.mmin == 10.0 && g.bbox.mmax == 40.0
+        },
+        _ => assert false,
+    }
+}
+
+test "roundtrip_multipatch_all_6_patch_types" {
+    let mp: MultiPatch = MultiPatch.from_parts(
+        [0u32, 3u32, 6u32, 10u32, 14u32, 18u32],
+        [.TriangleStrip, .TriangleFan, .OuterRing, .InnerRing, .FirstRing, .Ring],
+        [
+            // TriangleStrip (3)
+            PointZ.new(0.0, 0.0, 0.0, 1.0), PointZ.new(1.0, 0.0, 1.0, 2.0), PointZ.new(0.5, 1.0, 2.0, 3.0),
+            // TriangleFan (3)
+            PointZ.new(2.0, 2.0, 5.0, 4.0), PointZ.new(3.0, 2.0, 3.0, 5.0), PointZ.new(2.5, 3.0, 3.0, 6.0),
+            // OuterRing (4)
+            PointZ.new(0.0, 0.0, 1.0, 7.0), PointZ.new(0.0, 4.0, 1.0, 8.0), PointZ.new(4.0, 4.0, 1.0, 9.0), PointZ.new(0.0, 0.0, 1.0, 7.0),
+            // InnerRing (4)
+            PointZ.new(1.0, 1.0, 1.0, 10.0), PointZ.new(2.0, 1.0, 1.0, 11.0), PointZ.new(2.0, 2.0, 1.0, 12.0), PointZ.new(1.0, 1.0, 1.0, 10.0),
+            // FirstRing (4)
+            PointZ.new(5.0, 5.0, 2.0, 13.0), PointZ.new(5.0, 7.0, 2.0, 14.0), PointZ.new(7.0, 7.0, 2.0, 15.0), PointZ.new(5.0, 5.0, 2.0, 13.0),
+            // Ring (4)
+            PointZ.new(5.5, 5.5, 2.0, 16.0), PointZ.new(6.5, 5.5, 2.0, 17.0), PointZ.new(6.5, 6.5, 2.0, 18.0), PointZ.new(5.5, 5.5, 2.0, 16.0),
+        ],
+    )
+    let w: ShpWriter = ShpWriter.new(.MultiPatch)
+    w.write_shape(.MultiPatch(move mp))?
+    let out: ShpOutput = w.finish()
+    let shapes: Vec<Shape> = read_all_shapes(out.shp.view_of())?
+    assert shapes.len() == 1u64
+    match shapes[0u64] {
+        .MultiPatch(g) => {
+            assert g.part_count() == 6u64
+            assert g.part_types[0u64] == .TriangleStrip
+            assert g.part_types[1u64] == .TriangleFan
+            assert g.part_types[2u64] == .OuterRing
+            assert g.part_types[3u64] == .InnerRing
+            assert g.part_types[4u64] == .FirstRing
+            assert g.part_types[5u64] == .Ring
+            assert g.part_points(1u64)?[0u64] == PointZ.new(2.0, 2.0, 5.0, 4.0)
+            assert g.bbox.zmin == 0.0 && g.bbox.zmax == 5.0
+            assert g.bbox.mmin == 1.0 && g.bbox.mmax == 18.0
+        },
+        _ => assert false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Anti-DoS / corruption / truncation regression tests (panic_regression.rs)
+// ---------------------------------------------------------------------------
+
+priv fn build_raw_header(file_code: i32, file_len_words: i32, version: i32, shape_type: i32) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(100u64)
+    b.push_u32_be(file_code.to_u32())
+    let i: u64 = 0u64
+    while i < 5u64 { b.push_u32_be(0u32); i += 1u64 }
+    b.push_u32_be(file_len_words.to_u32())
+    b.push_u32_le(version.to_u32())
+    b.push_u32_le(shape_type.to_u32())
+    let j: u64 = 0u64
+    while j < 8u64 { b.push_u64_le(0u64); j += 1u64 }
+    b
+}
+
+test "error_cases_and_dos_regressions" {
+    // Truncated header
+    let got_eof: bool = try {
+        let _ = parse_shp_header([0u8, 0u8, 39u8, 10u8])?
+        false
+    } catch {
+        ShapefileError.UnexpectedEof { .. } => true,
+        _ => ?,
+    }
+    assert got_eof
+
+    // Invalid file code
+    let bad_fc: std.bytes.Bytes = build_raw_header(42i32, 50i32, 1000i32, 1i32)
+    let got_fc: bool = try {
+        let _ = parse_shp_header(bad_fc.view_of())?
+        false
+    } catch {
+        ShapefileError.InvalidFileCode { code } => code == 42i32,
+        _ => ?,
+    }
+    assert got_fc
+
+    // Invalid version
+    let bad_ver: std.bytes.Bytes = build_raw_header(9994i32, 50i32, 999i32, 1i32)
+    let got_ver: bool = try {
+        let _ = parse_shp_header(bad_ver.view_of())?
+        false
+    } catch {
+        ShapefileError.InvalidVersion { version } => version == 999i32,
+        _ => ?,
+    }
+    assert got_ver
+
+    // Invalid shape type
+    let bad_st: std.bytes.Bytes = build_raw_header(9994i32, 50i32, 1000i32, 99i32)
+    let got_st: bool = try {
+        let _ = parse_shp_header(bad_st.view_of())?
+        false
+    } catch {
+        ShapefileError.InvalidShapeType { code } => code == 99i32,
+        _ => ?,
+    }
+    assert got_st
+
+    // Negative file length
+    let neg_fl: std.bytes.Bytes = build_raw_header(9994i32, -6i32, 1000i32, 8i32)
+    let got_neg_fl: bool = try {
+        let _ = ShpReader.new(neg_fl.view_of())?
+        false
+    } catch {
+        ShapefileError.InvalidRecordSize => true,
+        _ => ?,
+    }
+    assert got_neg_fl
+
+    // Overflowing SHX file length (1_200_000_000 words)
+    let huge_shx: std.bytes.Bytes = build_raw_header(9994i32, 1_200_000_000i32, 1000i32, 1i32)
+    let got_huge_shx: bool = try {
+        let _ = ShxIndex.parse(huge_shx.view_of())?
+        false
+    } catch {
+        ShapefileError.InvalidRecordSize => true,
+        _ => ?,
+    }
+    assert got_huge_shx
+
+    // Huge record size (1_200_000_000 words)
+    let huge_rec: std.bytes.Bytes = build_raw_header(9994i32, 1000i32, 1000i32, 8i32)
+    huge_rec.push_u32_be(1u32)
+    huge_rec.push_u32_be(1_200_000_000u32)
+    let got_huge_rec: bool = try {
+        let _ = read_all_shapes(huge_rec.view_of())?
+        false
+    } catch {
+        ShapefileError.InvalidRecordSize => true,
+        _ => ?,
+    }
+    assert got_huge_rec
+
+    // Negative MultiPoint count
+    let neg_mp: std.bytes.Bytes = build_raw_header(9994i32, 154i32, 1000i32, 8i32)
+    neg_mp.push_u32_be(1u32)
+    neg_mp.push_u32_be(100u32) // 200 bytes
+    neg_mp.push_u32_le(8u32)
+    let k: u64 = 0u64
+    while k < 4u64 { neg_mp.push_u64_le(0u64); k += 1u64 }
+    neg_mp.push_u32_le((-1i32).to_u32())
+    let pad: u64 = 0u64
+    while pad < 160u64 { neg_mp.push_byte(0u8); pad += 1u64 }
+    let got_neg_mp: bool = try {
+        let _ = read_all_shapes(neg_mp.view_of())?
+        false
+    } catch {
+        ShapefileError.InvalidRecordSize => true,
+        _ => ?,
+    }
+    assert got_neg_mp
+
+    // Non-monotonic parts array (parts[0] = 5 > num_points = 0)
+    let bad_parts: std.bytes.Bytes = build_raw_header(9994i32, 78i32, 1000i32, 3i32)
+    bad_parts.push_u32_be(1u32)
+    bad_parts.push_u32_be(24u32) // 48 bytes = 44 + 4
+    bad_parts.push_u32_le(3u32)
+    let m: u64 = 0u64
+    while m < 4u64 { bad_parts.push_u64_le(0u64); m += 1u64 }
+    bad_parts.push_u32_le(1u32) // num_parts = 1
+    bad_parts.push_u32_le(0u32) // num_points = 0
+    bad_parts.push_u32_le(5u32) // parts[0] = 5 > 0
+    let got_bad_parts: bool = try {
+        let _ = read_all_shapes(bad_parts.view_of())?
+        false
+    } catch {
+        ShapefileError.InvalidPartIndex => true,
+        _ => ?,
+    }
+    assert got_bad_parts
+}
+
+// ---------------------------------------------------------------------------
+// 4. @budget(max_heap_allocs: 0) zero-allocation streaming & SHX verification
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_scan_points_and_shx(shp: [u8], shx: [u8]) -> f64 fails { ShapefileError } {
+    let hdr: ShpHeader = parse_shp_header(shp)?
+    let idx: ShxIndex = ShxIndex.parse(shx)?
+    let sum: f64 = hdr.bbox.xmin + hdr.bbox.xmax
+    let r: ShpReader = ShpReader.new(shp)?
+    loop {
+        match r.next_point_z()? {
+            .Some(p) => { sum = sum + p.x + p.y + p.z + p.m },
+            .None => break,
+        }
+    }
+    let last_idx: u64 = idx.len() - 1u64
+    let ent: ShxEntry = idx.entry(last_idx)?
+    let rec: ShpRecordRef = idx.read_record_ref_at(shp, last_idx, Limits.default())?
+    let lp: PointZ = rec.point_z_at(shp, 0u64)?
+    sum + lp.z + ent.offset_words.to_f64()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_scan_polygon_rings(shp: [u8]) -> f64 fails { ShapefileError } {
+    let r: ShpReader = ShpReader.new(shp)?
+    let total_area: f64 = 0.0
+    loop {
+        match r.next_record_ref()? {
+            .Some(rec) => {
+                let np: u64 = rec.num_parts.to_u64()
+                let k: u64 = 0u64
+                while k < np {
+                    total_area = total_area + rec.ring_signed_area(shp, k)?
+                    k += 1u64
+                }
+            },
+            .None => break,
+        }
+    }
+    total_area
+}
+
+test "zero_heap_allocs_budget_header_shx_pointz_and_polygon_ref" {
+    let wpz: ShpWriter = ShpWriter.new(.PointZ)
+    wpz.write_shape(.PointZ(PointZ.new(1.0, 2.0, 3.0, 4.0)))?
+    wpz.write_shape(.PointZ(PointZ.new(5.0, 6.0, 7.0, 8.0)))?
+    wpz.write_shape(.PointZ(PointZ.new(9.0, 10.0, 11.0, 12.0)))?
+    let outpz: ShpOutput = wpz.finish()
+    let got_pz: f64 = zero_alloc_scan_points_and_shx(outpz.shp.view_of(), outpz.shx.view_of())?
+    assert got_pz > 0.0
+
+    let pg: Polygon = Polygon.from_parts(
+        [0u32, 5u32],
+        [
+            Point.new(0.0, 0.0), Point.new(0.0, 10.0), Point.new(10.0, 10.0), Point.new(10.0, 0.0), Point.new(0.0, 0.0),
+            Point.new(2.0, 2.0), Point.new(6.0, 2.0), Point.new(6.0, 6.0), Point.new(2.0, 6.0), Point.new(2.0, 2.0),
+        ],
+    )
+    let wpg: ShpWriter = ShpWriter.new(.Polygon)
+    wpg.write_shape(.Polygon(move pg))?
+    let outpg: ShpOutput = wpg.finish()
+    // Outer +100, Hole -16 => net +84.0 with 0 heap allocations!
+    assert zero_alloc_scan_polygon_rings(outpg.shp.view_of())? == 84.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_scan_point2d_and_pointm(shp2d: [u8], shpm: [u8]) -> f64 fails { ShapefileError } {
+    let r2: ShpReader = ShpReader.new(shp2d)?
+    let acc: f64 = 0.0
+    loop {
+        match r2.next_point()? {
+            .Some(p) => { acc = acc + p.x + p.y },
+            .None => break,
+        }
+    }
+    let rm: ShpReader = ShpReader.new(shpm)?
+    loop {
+        match rm.next_point_m()? {
+            .Some(p) => { acc = acc + p.x + p.y + p.m },
+            .None => break,
+        }
+    }
+    acc
+}
+
+test "zero_alloc_point_and_pointm_plus_optional_m_omitted_and_trailing_padding" {
+    let w2: ShpWriter = ShpWriter.new(.Point)
+    w2.write_shape(.Point(Point.new(1.5, 2.5)))?
+    let o2: ShpOutput = w2.finish()
+
+    let wm: ShpWriter = ShpWriter.new(.PointM)
+    wm.write_shape(.PointM(PointM.new(3.0, 4.0, 5.0)))?
+    let om: ShpOutput = wm.finish()
+
+    assert zero_alloc_scan_point2d_and_pointm(o2.shp.view_of(), om.shp.view_of())? == 16.0
+
+    // MismatchShapeType when calling next_point on a PointM file
+    let got_mismatch: bool = try {
+        let rm: ShpReader = ShpReader.new(om.shp.view_of())?
+        let _ = rm.next_point()?
+        false
+    } catch {
+        ShapefileError.MismatchShapeType { expected, actual } => expected == .Point && actual == .PointM,
+        _ => ?,
+    }
+    assert got_mismatch
+
+    // MultiPointM / PolyLineZ / MultiPatch written without optional M section
+    let mpm_no_m: MultiPointM = MultiPointM {
+        bbox: BBox2D { xmin: 1.0, ymin: 2.0, xmax: 3.0, ymax: 4.0 },
+        mmin: 0.0,
+        mmax: 0.0,
+        has_m: false,
+        points: [PointM.new(1.0, 2.0, NO_DATA), PointM.new(3.0, 4.0, NO_DATA)],
+    }
+    let w_mpm: ShpWriter = ShpWriter.new(.MultiPointM)
+    w_mpm.write_shape(.MultiPointM(move mpm_no_m))?
+    let o_mpm: ShpOutput = w_mpm.finish()
+    match read_all_shapes(o_mpm.shp.view_of())?[0u64] {
+        .MultiPointM(g) => {
+            assert !g.has_m
+            assert g.points.len() == 2u64
+            assert f64_bits_eq(g.points[0u64].m, NO_DATA)
+            assert f64_bits_eq(g.points[1u64].m, NO_DATA)
+        },
+        _ => assert false,
+    }
+
+    // Point record with extra trailing padding bytes (24 bytes content instead of 20)
+    let pad_buf: std.bytes.Bytes = build_raw_header(9994i32, 66i32, 1000i32, 1i32)
+    pad_buf.push_u32_be(1u32)
+    pad_buf.push_u32_be(12u32) // 24 bytes (4 extra trailing bytes)
+    pad_buf.push_u32_le(1u32)
+    pad_buf.push_u64_le(std.f64.to_bits(7.5))
+    pad_buf.push_u64_le(std.f64.to_bits(-8.25))
+    pad_buf.push_u32_le(0xDEAD_BEEFu32)
+    let ps: Vec<Shape> = read_all_shapes(pad_buf.view_of())?
+    assert ps.len() == 1u64 && ps[0u64] == .Point(Point.new(7.5, -8.25))
+
+    // Invalid PatchType code in MultiPatch
+    let bad_mp: std.bytes.Bytes = build_raw_header(9994i32, 88i32, 1000i32, 31i32)
+    bad_mp.push_u32_be(1u32)
+    bad_mp.push_u32_be(34u32) // 68 bytes: 44 + 4 + 4 + 16(z range) = 68 (0 points, 1 part)
+    bad_mp.push_u32_le(31u32)
+    let k: u64 = 0u64
+    while k < 4u64 { bad_mp.push_u64_le(0u64); k += 1u64 }
+    bad_mp.push_u32_le(1u32) // num_parts = 1
+    bad_mp.push_u32_le(0u32) // num_points = 0
+    bad_mp.push_u32_le(0u32) // parts[0] = 0
+    bad_mp.push_u32_le(99u32) // invalid PatchType = 99
+    bad_mp.push_u64_le(0u64)
+    bad_mp.push_u64_le(0u64)
+    let got_patch_err: bool = try {
+        let _ = read_all_shapes(bad_mp.view_of())?
+        false
+    } catch {
+        ShapefileError.InvalidPatchType { code } => code == 99i32,
+        _ => ?,
+    }
+    assert got_patch_err
+}

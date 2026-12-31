@@ -1,0 +1,902 @@
+/// Core ESRI Shapefile geometry types, headers, bounding boxes, safety limits,
+/// and 2D planar ring orientation / point-in-ring algorithms.
+///
+/// Conforms to the *ESRI Shapefile Technical Description* (July 1998):
+/// - All 14 official `ShapeType` codes (`0, 1, 3, 5, 8, 11, 13, 15, 18, 21, 23, 25, 28, 31`)
+/// - All 6 `MultiPatch` `PatchType` codes (`0..=5`)
+/// - `NO_DATA` measure sentinel (`-1e39` / threshold `< -1e38`)
+/// - Clockwise outer rings (`signed_area >= 0`) vs counter-clockwise hole rings (`signed_area < 0`)
+namespace shapefile_dbf
+
+// ---------------------------------------------------------------------------
+// ESRI Shapefile binary constants & anti-DoS limits
+// ---------------------------------------------------------------------------
+
+/// Official ESRI Shapefile main header file code (`9994` big-endian).
+pub const SHP_FILE_CODE: i32 = 9994i32
+/// Official ESRI Shapefile format version (`1000` little-endian).
+pub const SHP_VERSION: i32 = 1000i32
+/// Fixed byte size of `.shp` and `.shx` main headers (`100` bytes = `50` 16-bit words).
+pub const SHP_HEADER_SIZE: u64 = 100u64
+/// Header length expressed in 16-bit words (`50`).
+pub const SHP_HEADER_WORDS: i32 = 50i32
+/// Byte size of each `.shp` record header (`8` bytes = `4` 16-bit words).
+pub const SHP_RECORD_HEADER_SIZE: u64 = 8u64
+/// Byte size of each `.shx` index entry (`8` bytes = `4` 16-bit words).
+pub const SHX_RECORD_SIZE: u64 = 8u64
+
+/// Canonical `NO_DATA` sentinel for Shapefile M (measure) values (`-10e38 == -1e39`),
+/// matching `shapefile-rs::NO_DATA`.
+pub const NO_DATA: f64 = -1.0e39
+/// ESRI specification threshold: any floating-point value `< -1e38` represents "no data".
+pub const NO_DATA_THRESHOLD: f64 = -1.0e38
+
+/// Default maximum points allowed in a single shape record (`16,777,216`).
+pub const DEFAULT_MAX_POINTS_PER_SHAPE: u64 = 16_777_216u64
+/// Default maximum parts allowed in a single shape record (`1,048,576`).
+pub const DEFAULT_MAX_PARTS_PER_SHAPE: u64 = 1_048_576u64
+/// Default maximum shapes/records allowed when reading an entire file (`16,777,216`).
+pub const DEFAULT_MAX_RECORDS: u64 = 16_777_216u64
+/// Default maximum fields allowed in a `.dbf` schema (`4,096`).
+pub const DEFAULT_MAX_DBF_FIELDS: u64 = 4_096u64
+
+/// Configurable anti-OOM / anti-DoS decoding limits.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    pub max_points_per_shape: u64
+    pub max_parts_per_shape: u64
+    pub max_records: u64
+    pub max_dbf_fields: u64
+}
+
+/// Default decoding limits suitable for general GIS datasets.
+@inline(always)
+pub fn Limits.default() -> Limits {
+    Limits {
+        max_points_per_shape: DEFAULT_MAX_POINTS_PER_SHAPE,
+        max_parts_per_shape: DEFAULT_MAX_PARTS_PER_SHAPE,
+        max_records: DEFAULT_MAX_RECORDS,
+        max_dbf_fields: DEFAULT_MAX_DBF_FIELDS,
+    }
+}
+
+/// Returns true iff `m` represents an ESRI Shapefile "no data" measure (`m < -1e38`).
+@inline(always)
+pub fn is_no_data(m: f64) -> bool {
+    m < NO_DATA_THRESHOLD
+}
+
+/// Clamp measure values below `NO_DATA` to canonical `NO_DATA` (matching `shapefile-rs`).
+@inline(always)
+pub fn clamp_m(v: f64) -> f64 {
+    if v < NO_DATA { NO_DATA } else { v }
+}
+
+// ---------------------------------------------------------------------------
+// ShapeType (all 14 official ESRI codes)
+// ---------------------------------------------------------------------------
+
+/// Official ESRI Shapefile geometry type discriminator.
+@derive(Copy, Eq, Show)
+pub enum ShapeType {
+    NullShape
+    Point
+    PolyLine
+    Polygon
+    MultiPoint
+    PointZ
+    PolyLineZ
+    PolygonZ
+    MultiPointZ
+    PointM
+    PolyLineM
+    PolygonM
+    MultiPointM
+    MultiPatch
+}
+
+/// Convert a `ShapeType` to its official ESRI numeric code (`i32` LE on wire).
+@inline(always)
+pub fn ShapeType.to_code(t: ShapeType) -> i32 {
+    match t {
+        .NullShape => 0i32,
+        .Point => 1i32,
+        .PolyLine => 3i32,
+        .Polygon => 5i32,
+        .MultiPoint => 8i32,
+        .PointZ => 11i32,
+        .PolyLineZ => 13i32,
+        .PolygonZ => 15i32,
+        .MultiPointZ => 18i32,
+        .PointM => 21i32,
+        .PolyLineM => 23i32,
+        .PolygonM => 25i32,
+        .MultiPointM => 28i32,
+        .MultiPatch => 31i32,
+    }
+}
+
+/// Decode an ESRI `i32` shape type code into a `ShapeType`.
+@inline(always)
+pub fn ShapeType.from_code(code: i32) -> ShapeType fails { ShapefileError } {
+    match code {
+        0i32 => .NullShape,
+        1i32 => .Point,
+        3i32 => .PolyLine,
+        5i32 => .Polygon,
+        8i32 => .MultiPoint,
+        11i32 => .PointZ,
+        13i32 => .PolyLineZ,
+        15i32 => .PolygonZ,
+        18i32 => .MultiPointZ,
+        21i32 => .PointM,
+        23i32 => .PolyLineM,
+        25i32 => .PolygonM,
+        28i32 => .MultiPointM,
+        31i32 => .MultiPatch,
+        _ => fail .InvalidShapeType { code },
+    }
+}
+
+/// True iff this `ShapeType` carries Z elevation coordinates.
+@inline(always)
+pub fn ShapeType.has_z(t: ShapeType) -> bool {
+    match t {
+        .PointZ | .PolyLineZ | .PolygonZ | .MultiPointZ | .MultiPatch => true,
+        _ => false,
+    }
+}
+
+/// True iff this `ShapeType` supports M measure values (explicit M types, Z types, and MultiPatch).
+@inline(always)
+pub fn ShapeType.has_m(t: ShapeType) -> bool {
+    match t {
+        .PointM | .PolyLineM | .PolygonM | .MultiPointM | .PointZ | .PolyLineZ | .PolygonZ | .MultiPointZ | .MultiPatch => true,
+        _ => false,
+    }
+}
+
+/// True iff this `ShapeType` can contain multiple parts/rings/patches.
+@inline(always)
+pub fn ShapeType.is_multipart(t: ShapeType) -> bool {
+    match t {
+        .PolyLine | .Polygon | .PolyLineM | .PolygonM | .PolyLineZ | .PolygonZ | .MultiPatch => true,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PatchType (MultiPatch part discriminators 0..=5)
+// ---------------------------------------------------------------------------
+
+/// Part type discriminator for `MultiPatch` (`ShapeType = 31`).
+@derive(Copy, Eq, Show)
+pub enum PatchType {
+    /// Linked strip of triangles (0).
+    TriangleStrip
+    /// Linked fan of triangles (1).
+    TriangleFan
+    /// Outer ring of a polygon (2).
+    OuterRing
+    /// Hole ring of a polygon (3).
+    InnerRing
+    /// First ring of a polygon of unspecified type (4).
+    FirstRing
+    /// Ring of a polygon of unspecified type (5).
+    Ring
+}
+
+/// Convert `PatchType` to its ESRI `i32` code (`0..=5`).
+@inline(always)
+pub fn PatchType.to_code(pt: PatchType) -> i32 {
+    match pt {
+        .TriangleStrip => 0i32,
+        .TriangleFan => 1i32,
+        .OuterRing => 2i32,
+        .InnerRing => 3i32,
+        .FirstRing => 4i32,
+        .Ring => 5i32,
+    }
+}
+
+/// Decode an ESRI `i32` patch type code (`0..=5`).
+@inline(always)
+pub fn PatchType.from_code(code: i32) -> PatchType fails { ShapefileError } {
+    match code {
+        0i32 => .TriangleStrip,
+        1i32 => .TriangleFan,
+        2i32 => .OuterRing,
+        3i32 => .InnerRing,
+        4i32 => .FirstRing,
+        5i32 => .Ring,
+        _ => fail .InvalidPatchType { code },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ring orientation (ESRI: clockwise = outer, counter-clockwise = hole)
+// ---------------------------------------------------------------------------
+
+/// Classification of a polygon ring per ESRI Shapefile winding rule.
+@derive(Copy, Eq, Show)
+pub enum RingKind {
+    /// Exterior ring (clockwise vertex order, signed area `>= 0`).
+    Outer
+    /// Interior hole ring (counter-clockwise vertex order, signed area `< 0`).
+    Inner
+}
+
+// ---------------------------------------------------------------------------
+// Bounding boxes & Headers
+// ---------------------------------------------------------------------------
+
+/// Full 4D bounding box stored in `.shp`/`.shx` 100-byte main headers and Z shapes.
+@derive(Copy, Eq, Show)
+pub struct BBox {
+    pub xmin: f64
+    pub ymin: f64
+    pub xmax: f64
+    pub ymax: f64
+    pub zmin: f64
+    pub zmax: f64
+    pub mmin: f64
+    pub mmax: f64
+}
+
+/// Zero-initialized bounding box.
+@inline(always)
+pub fn BBox.zero() -> BBox {
+    BBox {
+        xmin: 0.0,
+        ymin: 0.0,
+        xmax: 0.0,
+        ymax: 0.0,
+        zmin: 0.0,
+        zmax: 0.0,
+        mmin: 0.0,
+        mmax: 0.0,
+    }
+}
+
+/// 2D bounding box `[xmin, ymin, xmax, ymax]` stored in 2D multi-vertex shapes.
+@derive(Copy, Eq, Show)
+pub struct BBox2D {
+    pub xmin: f64
+    pub ymin: f64
+    pub xmax: f64
+    pub ymax: f64
+}
+
+/// Zero-initialized 2D bounding box.
+@inline(always)
+pub fn BBox2D.zero() -> BBox2D {
+    BBox2D {
+        xmin: 0.0,
+        ymin: 0.0,
+        xmax: 0.0,
+        ymax: 0.0,
+    }
+}
+
+/// Decoded 100-byte main header of an ESRI `.shp` or `.shx` file.
+@derive(Eq, Show)
+pub struct ShpHeader {
+    /// File length in 16-bit words (including the 50-word header).
+    pub file_length_words: i32
+    /// Format version (`1000`).
+    pub version: i32
+    /// Declared geometry type for the file.
+    pub shape_type: ShapeType
+    /// Global bounding box (`xmin/ymin/xmax/ymax/zmin/zmax/mmin/mmax`).
+    pub bbox: BBox
+}
+
+/// Total file length in bytes (`file_length_words * 2`).
+@inline(always)
+pub fn ShpHeader.byte_len(h: ShpHeader) -> u64 {
+    h.file_length_words.to_u64() * 2u64
+}
+
+/// Decoded 8-byte big-endian record header preceding every `.shp` shape record.
+@derive(Copy, Eq, Show)
+pub struct RecordHeader {
+    /// 1-based record number.
+    pub record_number: i32
+    /// Content length in 16-bit words (excluding the 8-byte record header).
+    pub content_length_words: i32
+}
+
+/// Record content length in bytes (`content_length_words * 2`).
+@inline(always)
+pub fn RecordHeader.content_byte_len(h: RecordHeader) -> u64 {
+    h.content_length_words.to_u64() * 2u64
+}
+
+// ---------------------------------------------------------------------------
+// Point primitives (2D, M, Z)
+// ---------------------------------------------------------------------------
+
+/// 2D point (`x`, `y`).
+@derive(Copy, Eq, Show)
+pub struct Point {
+    pub x: f64
+    pub y: f64
+}
+
+@inline(always)
+pub fn Point.new(x: f64, y: f64) -> Point {
+    Point { x, y }
+}
+
+/// Measured 2D point (`x`, `y`, `m`).
+@derive(Copy, Eq, Show)
+pub struct PointM {
+    pub x: f64
+    pub y: f64
+    pub m: f64
+}
+
+@inline(always)
+pub fn PointM.new(x: f64, y: f64, m: f64) -> PointM {
+    PointM { x, y, m }
+}
+
+/// 3D point with optional measure (`x`, `y`, `z`, `m`).
+@derive(Copy, Eq, Show)
+pub struct PointZ {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub m: f64
+}
+
+@inline(always)
+pub fn PointZ.new(x: f64, y: f64, z: f64, m: f64) -> PointZ {
+    PointZ { x, y, z, m }
+}
+
+// ---------------------------------------------------------------------------
+// Composite Shape structs (flat-packed parts + points for cache efficiency)
+// ---------------------------------------------------------------------------
+
+/// 2D `MultiPoint` (`ShapeType = 8`).
+@derive(Eq, Show)
+pub struct MultiPoint {
+    pub bbox: BBox2D
+    pub points: Vec<Point>
+}
+
+/// Measured `MultiPointM` (`ShapeType = 28`).
+@derive(Eq, Show)
+pub struct MultiPointM {
+    pub bbox: BBox2D
+    pub mmin: f64
+    pub mmax: f64
+    pub has_m: bool
+    pub points: Vec<PointM>
+}
+
+/// 3D `MultiPointZ` (`ShapeType = 18`).
+@derive(Eq, Show)
+pub struct MultiPointZ {
+    pub bbox: BBox
+    pub has_m: bool
+    pub points: Vec<PointZ>
+}
+
+/// 2D `PolyLine` (`ShapeType = 3`) with flat-packed `parts` start offsets and `points`.
+@derive(Eq, Show)
+pub struct PolyLine {
+    pub bbox: BBox2D
+    pub parts: Vec<u32>
+    pub points: Vec<Point>
+}
+
+/// Measured `PolyLineM` (`ShapeType = 23`).
+@derive(Eq, Show)
+pub struct PolyLineM {
+    pub bbox: BBox2D
+    pub mmin: f64
+    pub mmax: f64
+    pub has_m: bool
+    pub parts: Vec<u32>
+    pub points: Vec<PointM>
+}
+
+/// 3D `PolyLineZ` (`ShapeType = 13`).
+@derive(Eq, Show)
+pub struct PolyLineZ {
+    pub bbox: BBox
+    pub has_m: bool
+    pub parts: Vec<u32>
+    pub points: Vec<PointZ>
+}
+
+/// 2D `Polygon` (`ShapeType = 5`) with flat-packed ring start offsets and `points`.
+@derive(Eq, Show)
+pub struct Polygon {
+    pub bbox: BBox2D
+    pub parts: Vec<u32>
+    pub points: Vec<Point>
+}
+
+/// Measured `PolygonM` (`ShapeType = 25`).
+@derive(Eq, Show)
+pub struct PolygonM {
+    pub bbox: BBox2D
+    pub mmin: f64
+    pub mmax: f64
+    pub has_m: bool
+    pub parts: Vec<u32>
+    pub points: Vec<PointM>
+}
+
+/// 3D `PolygonZ` (`ShapeType = 15`).
+@derive(Eq, Show)
+pub struct PolygonZ {
+    pub bbox: BBox
+    pub has_m: bool
+    pub parts: Vec<u32>
+    pub points: Vec<PointZ>
+}
+
+/// 3D `MultiPatch` (`ShapeType = 31`) with flat-packed part offsets, patch types, and `PointZ`s.
+@derive(Eq, Show)
+pub struct MultiPatch {
+    pub bbox: BBox
+    pub has_m: bool
+    pub parts: Vec<u32>
+    pub part_types: Vec<PatchType>
+    pub points: Vec<PointZ>
+}
+
+/// Unified tagged union covering all 14 official ESRI Shapefile geometry types.
+@derive(Eq, Show)
+pub enum Shape {
+    NullShape
+    Point(Point)
+    PolyLine(PolyLine)
+    Polygon(Polygon)
+    MultiPoint(MultiPoint)
+    PointZ(PointZ)
+    PolyLineZ(PolyLineZ)
+    PolygonZ(PolygonZ)
+    MultiPointZ(MultiPointZ)
+    PointM(PointM)
+    PolyLineM(PolyLineM)
+    PolygonM(PolygonM)
+    MultiPointM(MultiPointM)
+    MultiPatch(MultiPatch)
+}
+
+/// Return the `ShapeType` discriminator of any `Shape`.
+@inline(always)
+pub fn Shape.shape_type(s: Shape) -> ShapeType {
+    match s {
+        .NullShape => .NullShape,
+        .Point(_) => .Point,
+        .PolyLine(_) => .PolyLine,
+        .Polygon(_) => .Polygon,
+        .MultiPoint(_) => .MultiPoint,
+        .PointZ(_) => .PointZ,
+        .PolyLineZ(_) => .PolyLineZ,
+        .PolygonZ(_) => .PolygonZ,
+        .MultiPointZ(_) => .MultiPointZ,
+        .PointM(_) => .PointM,
+        .PolyLineM(_) => .PolyLineM,
+        .PolygonM(_) => .PolygonM,
+        .MultiPointM(_) => .MultiPointM,
+        .MultiPatch(_) => .MultiPatch,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-copy part slice helpers on flat-packed composite shapes
+// ---------------------------------------------------------------------------
+
+/// Compute `(start, end)` vertex index bounds for part `part_idx` inside a flat-packed shape.
+@inline(always)
+pub fn part_bounds(parts: [u32], total_points: u64, part_idx: u64) -> (u64, u64) fails { ShapefileError } {
+    let n_parts: u64 = parts.len()
+    if part_idx >= n_parts {
+        fail .IndexOutOfBounds { index: part_idx, count: n_parts }
+    }
+    let start: u64 = parts[part_idx].to_u64()
+    let end: u64 = if part_idx + 1u64 < n_parts {
+        parts[part_idx + 1u64].to_u64()
+    } else {
+        total_points
+    }
+    if start > end || end > total_points {
+        fail .InvalidPartIndex
+    }
+    (start, end)
+}
+
+pub fn PolyLine.part_count(pl: PolyLine) -> u64 { pl.parts.len() }
+
+pub fn PolyLine.part_points(pl: PolyLine, part_idx: u64) -> [Point] fails { ShapefileError } {
+    let (s, e) = part_bounds(pl.parts.view_of(), pl.points.len(), part_idx)?
+    pl.points.view_of()[s..e]
+}
+
+pub fn PolyLineM.part_count(pl: PolyLineM) -> u64 { pl.parts.len() }
+
+pub fn PolyLineM.part_points(pl: PolyLineM, part_idx: u64) -> [PointM] fails { ShapefileError } {
+    let (s, e) = part_bounds(pl.parts.view_of(), pl.points.len(), part_idx)?
+    pl.points.view_of()[s..e]
+}
+
+pub fn PolyLineZ.part_count(pl: PolyLineZ) -> u64 { pl.parts.len() }
+
+pub fn PolyLineZ.part_points(pl: PolyLineZ, part_idx: u64) -> [PointZ] fails { ShapefileError } {
+    let (s, e) = part_bounds(pl.parts.view_of(), pl.points.len(), part_idx)?
+    pl.points.view_of()[s..e]
+}
+
+pub fn Polygon.ring_count(pg: Polygon) -> u64 { pg.parts.len() }
+
+pub fn Polygon.ring_points(pg: Polygon, ring_idx: u64) -> [Point] fails { ShapefileError } {
+    let (s, e) = part_bounds(pg.parts.view_of(), pg.points.len(), ring_idx)?
+    pg.points.view_of()[s..e]
+}
+
+pub fn Polygon.ring_kind(pg: Polygon, ring_idx: u64) -> RingKind fails { ShapefileError } {
+    let pts: [Point] = pg.ring_points(ring_idx)?
+    if is_outer_ring(pts) { .Outer } else { .Inner }
+}
+
+pub fn PolygonM.ring_count(pg: PolygonM) -> u64 { pg.parts.len() }
+
+pub fn PolygonM.ring_points(pg: PolygonM, ring_idx: u64) -> [PointM] fails { ShapefileError } {
+    let (s, e) = part_bounds(pg.parts.view_of(), pg.points.len(), ring_idx)?
+    pg.points.view_of()[s..e]
+}
+
+pub fn PolygonM.ring_kind(pg: PolygonM, ring_idx: u64) -> RingKind fails { ShapefileError } {
+    let pts: [PointM] = pg.ring_points(ring_idx)?
+    if is_outer_ring_m(pts) { .Outer } else { .Inner }
+}
+
+pub fn PolygonZ.ring_count(pg: PolygonZ) -> u64 { pg.parts.len() }
+
+pub fn PolygonZ.ring_points(pg: PolygonZ, ring_idx: u64) -> [PointZ] fails { ShapefileError } {
+    let (s, e) = part_bounds(pg.parts.view_of(), pg.points.len(), ring_idx)?
+    pg.points.view_of()[s..e]
+}
+
+pub fn PolygonZ.ring_kind(pg: PolygonZ, ring_idx: u64) -> RingKind fails { ShapefileError } {
+    let pts: [PointZ] = pg.ring_points(ring_idx)?
+    if is_outer_ring_z(pts) { .Outer } else { .Inner }
+}
+
+pub fn MultiPatch.part_count(mp: MultiPatch) -> u64 { mp.parts.len() }
+
+pub fn MultiPatch.part_points(mp: MultiPatch, part_idx: u64) -> [PointZ] fails { ShapefileError } {
+    let (s, e) = part_bounds(mp.parts.view_of(), mp.points.len(), part_idx)?
+    mp.points.view_of()[s..e]
+}
+
+// ---------------------------------------------------------------------------
+// Signed-area ring classification & point-in-ring (ESRI 1998 spec)
+// ---------------------------------------------------------------------------
+
+/// Compute the ESRI signed area of a 2D ring:
+/// `0.5 * sum_{i=0}^{n-2} (p[i+1].x - p[i].x) * (p[i+1].y + p[i].y)`.
+///
+/// Per ESRI Shapefile Technical Description (1998):
+/// - Positive (`>= 0.0`): clockwise -> **outer ring**
+/// - Negative (`< 0.0`): counter-clockwise -> **inner hole ring**
+pub fn ring_signed_area(points: [Point]) -> f64 {
+    let n: u64 = points.len()
+    if n < 2u64 {
+        return 0.0
+    }
+    let acc: f64 = 0.0
+    let i: u64 = 0u64
+    let last: u64 = n - 1u64
+    while i < last {
+        let p0: Point = points[i]
+        let p1: Point = points[i + 1u64]
+        acc = acc + (p1.x - p0.x) * (p1.y + p0.y)
+        i += 1u64
+    }
+    acc * 0.5
+}
+
+/// Compute the ESRI signed area of a `PointM` ring (using XY projection).
+pub fn ring_signed_area_m(points: [PointM]) -> f64 {
+    let n: u64 = points.len()
+    if n < 2u64 {
+        return 0.0
+    }
+    let acc: f64 = 0.0
+    let i: u64 = 0u64
+    let last: u64 = n - 1u64
+    while i < last {
+        let p0: PointM = points[i]
+        let p1: PointM = points[i + 1u64]
+        acc = acc + (p1.x - p0.x) * (p1.y + p0.y)
+        i += 1u64
+    }
+    acc * 0.5
+}
+
+/// Compute the ESRI signed area of a `PointZ` ring (using XY projection).
+pub fn ring_signed_area_z(points: [PointZ]) -> f64 {
+    let n: u64 = points.len()
+    if n < 2u64 {
+        return 0.0
+    }
+    let acc: f64 = 0.0
+    let i: u64 = 0u64
+    let last: u64 = n - 1u64
+    while i < last {
+        let p0: PointZ = points[i]
+        let p1: PointZ = points[i + 1u64]
+        acc = acc + (p1.x - p0.x) * (p1.y + p0.y)
+        i += 1u64
+    }
+    acc * 0.5
+}
+
+/// Returns true iff the 2D ring is oriented clockwise (outer ring per ESRI spec).
+@inline(always)
+pub fn is_outer_ring(points: [Point]) -> bool {
+    ring_signed_area(points) >= 0.0
+}
+
+/// Returns true iff the `PointM` ring is oriented clockwise (outer ring per ESRI spec).
+@inline(always)
+pub fn is_outer_ring_m(points: [PointM]) -> bool {
+    ring_signed_area_m(points) >= 0.0
+}
+
+/// Returns true iff the `PointZ` ring is oriented clockwise (outer ring per ESRI spec).
+@inline(always)
+pub fn is_outer_ring_z(points: [PointZ]) -> bool {
+    ring_signed_area_z(points) >= 0.0
+}
+
+/// Even-odd ray-casting test: returns true iff `(px, py)` lies strictly inside `ring`.
+pub fn point_in_ring(px: f64, py: f64, ring: [Point]) -> bool {
+    let n: u64 = ring.len()
+    if n < 3u64 {
+        return false
+    }
+    let inside: bool = false
+    let j: u64 = n - 1u64
+    let i: u64 = 0u64
+    while i < n {
+        let pi: Point = ring[i]
+        let pj: Point = ring[j]
+        let cond_i: bool = pi.y > py
+        let cond_j: bool = pj.y > py
+        if cond_i != cond_j {
+            let x_intersect: f64 = pi.x + (py - pi.y) * (pj.x - pi.x) / (pj.y - pi.y)
+            if px < x_intersect {
+                inside = !inside
+            }
+        }
+        j = i
+        i += 1u64
+    }
+    inside
+}
+
+/// Point-in-polygon test accounting for multiple outer rings and interior hole rings.
+pub fn point_in_polygon(px: f64, py: f64, pg: Polygon) -> bool fails { ShapefileError } {
+    if px < pg.bbox.xmin || px > pg.bbox.xmax || py < pg.bbox.ymin || py > pg.bbox.ymax {
+        return false
+    }
+    let inside: bool = false
+    let n_rings: u64 = pg.parts.len()
+    let r: u64 = 0u64
+    while r < n_rings {
+        let ring: [Point] = pg.ring_points(r)?
+        if point_in_ring(px, py, ring) {
+            inside = !inside
+        }
+        r += 1u64
+    }
+    inside
+}
+
+// ---------------------------------------------------------------------------
+// Constructors with automatic BBox calculation
+// ---------------------------------------------------------------------------
+
+/// Compute a `BBox2D` from a non-empty slice of 2D points (or zero bbox if empty).
+pub fn compute_bbox_2d(points: [Point]) -> BBox2D {
+    if points.is_empty() {
+        return BBox2D.zero()
+    }
+    let p0: Point = points[0u64]
+    let xmin: f64 = p0.x
+    let ymin: f64 = p0.y
+    let xmax: f64 = p0.x
+    let ymax: f64 = p0.y
+    let i: u64 = 1u64
+    let n: u64 = points.len()
+    while i < n {
+        let p: Point = points[i]
+        if p.x < xmin { xmin = p.x }
+        if p.y < ymin { ymin = p.y }
+        if p.x > xmax { xmax = p.x }
+        if p.y > ymax { ymax = p.y }
+        i += 1u64
+    }
+    BBox2D { xmin, ymin, xmax, ymax }
+}
+
+/// Compute `(BBox2D, mmin, mmax)` from a slice of `PointM`.
+pub fn compute_bbox_m(points: [PointM]) -> (BBox2D, f64, f64) {
+    if points.is_empty() {
+        return (BBox2D.zero(), 0.0, 0.0)
+    }
+    let p0: PointM = points[0u64]
+    let xmin: f64 = p0.x
+    let ymin: f64 = p0.y
+    let xmax: f64 = p0.x
+    let ymax: f64 = p0.y
+    let has_valid_m: bool = false
+    let mmin: f64 = 0.0
+    let mmax: f64 = 0.0
+    let i: u64 = 0u64
+    let n: u64 = points.len()
+    while i < n {
+        let p: PointM = points[i]
+        if p.x < xmin { xmin = p.x }
+        if p.y < ymin { ymin = p.y }
+        if p.x > xmax { xmax = p.x }
+        if p.y > ymax { ymax = p.y }
+        if !is_no_data(p.m) {
+            if !has_valid_m {
+                mmin = p.m
+                mmax = p.m
+                has_valid_m = true
+            } else {
+                if p.m < mmin { mmin = p.m }
+                if p.m > mmax { mmax = p.m }
+            }
+        }
+        i += 1u64
+    }
+    (BBox2D { xmin, ymin, xmax, ymax }, mmin, mmax)
+}
+
+/// Compute a 4D `BBox` from a slice of `PointZ`.
+pub fn compute_bbox_z(points: [PointZ]) -> BBox {
+    if points.is_empty() {
+        return BBox.zero()
+    }
+    let p0: PointZ = points[0u64]
+    let xmin: f64 = p0.x
+    let ymin: f64 = p0.y
+    let xmax: f64 = p0.x
+    let ymax: f64 = p0.y
+    let zmin: f64 = p0.z
+    let zmax: f64 = p0.z
+    let has_valid_m: bool = false
+    let mmin: f64 = 0.0
+    let mmax: f64 = 0.0
+    let i: u64 = 0u64
+    let n: u64 = points.len()
+    while i < n {
+        let p: PointZ = points[i]
+        if p.x < xmin { xmin = p.x }
+        if p.y < ymin { ymin = p.y }
+        if p.x > xmax { xmax = p.x }
+        if p.y > ymax { ymax = p.y }
+        if p.z < zmin { zmin = p.z }
+        if p.z > zmax { zmax = p.z }
+        if !is_no_data(p.m) {
+            if !has_valid_m {
+                mmin = p.m
+                mmax = p.m
+                has_valid_m = true
+            } else {
+                if p.m < mmin { mmin = p.m }
+                if p.m > mmax { mmax = p.m }
+            }
+        }
+        i += 1u64
+    }
+    BBox { xmin, ymin, xmax, ymax, zmin, zmax, mmin, mmax }
+}
+
+/// Build a `MultiPoint` computing its `BBox2D` automatically.
+pub fn MultiPoint.from_points(move points: Vec<Point>) -> MultiPoint {
+    let bbox: BBox2D = compute_bbox_2d(points.view_of())
+    MultiPoint { bbox, points }
+}
+
+/// Build a `MultiPointM` computing its `BBox2D` and M range automatically.
+pub fn MultiPointM.from_points(move points: Vec<PointM>) -> MultiPointM {
+    let (bbox, mmin, mmax) = compute_bbox_m(points.view_of())
+    MultiPointM { bbox, mmin, mmax, has_m: true, points }
+}
+
+/// Build a `MultiPointZ` computing its 4D `BBox` automatically.
+pub fn MultiPointZ.from_points(move points: Vec<PointZ>) -> MultiPointZ {
+    let bbox: BBox = compute_bbox_z(points.view_of())
+    MultiPointZ { bbox, has_m: true, points }
+}
+
+/// Build a `PolyLine` from flat `parts` and `points`, computing `BBox2D` automatically.
+pub fn PolyLine.from_parts(move parts: Vec<u32>, move points: Vec<Point>) -> PolyLine {
+    let bbox: BBox2D = compute_bbox_2d(points.view_of())
+    PolyLine { bbox, parts, points }
+}
+
+/// Build a `PolyLineM` from flat `parts` and `points`, computing `BBox2D` and M range automatically.
+pub fn PolyLineM.from_parts(move parts: Vec<u32>, move points: Vec<PointM>) -> PolyLineM {
+    let (bbox, mmin, mmax) = compute_bbox_m(points.view_of())
+    PolyLineM { bbox, mmin, mmax, has_m: true, parts, points }
+}
+
+/// Build a `PolyLineZ` from flat `parts` and `points`, computing 4D `BBox` automatically.
+pub fn PolyLineZ.from_parts(move parts: Vec<u32>, move points: Vec<PointZ>) -> PolyLineZ {
+    let bbox: BBox = compute_bbox_z(points.view_of())
+    PolyLineZ { bbox, has_m: true, parts, points }
+}
+
+/// Build a `Polygon` from flat `parts` and `points`, computing `BBox2D` automatically.
+pub fn Polygon.from_parts(move parts: Vec<u32>, move points: Vec<Point>) -> Polygon {
+    let bbox: BBox2D = compute_bbox_2d(points.view_of())
+    Polygon { bbox, parts, points }
+}
+
+/// Build a `PolygonM` from flat `parts` and `points`, computing `BBox2D` and M range automatically.
+pub fn PolygonM.from_parts(move parts: Vec<u32>, move points: Vec<PointM>) -> PolygonM {
+    let (bbox, mmin, mmax) = compute_bbox_m(points.view_of())
+    PolygonM { bbox, mmin, mmax, has_m: true, parts, points }
+}
+
+/// Build a `PolygonZ` from flat `parts` and `points`, computing 4D `BBox` automatically.
+pub fn PolygonZ.from_parts(move parts: Vec<u32>, move points: Vec<PointZ>) -> PolygonZ {
+    let bbox: BBox = compute_bbox_z(points.view_of())
+    PolygonZ { bbox, has_m: true, parts, points }
+}
+
+/// Build a `MultiPatch` from flat `parts`, `part_types`, and `points`, computing 4D `BBox`.
+pub fn MultiPatch.from_parts(move parts: Vec<u32>, move part_types: Vec<PatchType>, move points: Vec<PointZ>) -> MultiPatch {
+    let bbox: BBox = compute_bbox_z(points.view_of())
+    MultiPatch { bbox, has_m: true, parts, part_types, points }
+}
+
+/// Close a 2D ring if needed and reverse it if its winding does not match `want` (ESRI rule).
+pub fn normalize_ring(ring: [Point], want: RingKind) -> Vec<Point> {
+    let n: u64 = ring.len()
+    let out: Vec<Point> = Vec.with_capacity<Point>(n + 1u64)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(ring[i])
+        i += 1u64
+    }
+    if n >= 1u64 {
+        let first: Point = out[0u64]
+        let last: Point = out[n - 1u64]
+        if first.x != last.x || first.y != last.y {
+            out.push(first)
+        }
+    }
+    let is_outer: bool = is_outer_ring(out.view_of())
+    let need_reverse: bool = match want {
+        .Outer => !is_outer,
+        .Inner => is_outer,
+    }
+    if need_reverse {
+        let len: u64 = out.len()
+        let lo: u64 = 0u64
+        let hi: u64 = if len > 0u64 { len - 1u64 } else { 0u64 }
+        while lo < hi {
+            let tmp: Point = out[lo]
+            out[lo] = out[hi]
+            out[hi] = tmp
+            lo += 1u64
+            hi -= 1u64
+        }
+    }
+    out
+}

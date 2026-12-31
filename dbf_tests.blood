@@ -1,0 +1,257 @@
+/// Comprehensive tests for dBASE III/IV / Visual FoxPro (`.dbf`) reader and writer:
+/// - Upstream golden fixture (`multipatch.dbf`) byte decoding
+/// - Round-trip of all 9 field types (`C`, `N`, `F`, `L`, `D`, `I`, `B`/`O`, `Y`, `T`)
+/// - Active (`0x20`) vs deleted (`0x2A`) records, streaming `record_at` / `read_field` / `raw_field_bytes`
+/// - `DbfDateTime` Gregorian <-> Julian Day Number exactness
+/// - `@budget(max_heap_allocs: 0)` for `parse_dbf_header`
+/// - Malformed / truncated `.dbf` error handling
+namespace shapefile_dbf
+
+priv fn dbf_hex_to_bytes(hex: str) -> Vec<u8> {
+    let v: Vec<u8> = []
+    let _ = v.push_hex_decoded(hex) ?? 0u64
+    v
+}
+
+test "golden_upstream_multipatch_dbf" {
+    let raw: Vec<u8> = dbf_hex_to_bytes("03760902010000004100330000000000000000000000000000000000000000006e616d65000000000000004300000000320000000000000000000000000000000d20686f757365312020202020202020202020202020202020202020202020202020202020202020202020202020202020202020")
+    let r: DbfReader = DbfReader.parse(raw.view_of())?
+    let hdr: DbfHeader = r.header()
+    assert hdr.version == 0x03u8
+    assert hdr.update_year == 2018u16 && hdr.update_month == 9u8 && hdr.update_day == 2u8
+    assert hdr.num_records == 1u32
+    assert hdr.header_len == 65u16 && hdr.record_len == 51u16
+    assert r.fields().len() == 1u64
+    assert r.fields()[0u64].name == "name"
+    assert r.fields()[0u64].field_type == .Character
+    assert r.fields()[0u64].length == 50u16
+    assert r.field_index("name") == .Some(0u64)
+    assert r.field_index("missing") == .None
+
+    let rec: DbfRecord = r.record_at(raw.view_of(), 0u64)?
+    assert !rec.deleted
+    assert rec.values.len() == 1u64
+    assert rec.values[0u64] == .Character("house1")
+}
+
+test "dbf_all_9_field_types_and_deleted_records_roundtrip" {
+    let w: DbfWriter = DbfWriter.with_meta(DBF_VERSION_VFP, 2026u16, 12u8, 31u8, 0x57u8)
+    w.add_field("CITY", .Character, 20u8, 0u8)?
+    w.add_field("POP", .Numeric, 10u8, 0u8)?
+    w.add_field("TEMP", .Float, 8u8, 2u8)?
+    w.add_field("CAPITAL", .Logical, 1u8, 0u8)?
+    w.add_field("FOUNDED", .Date, 8u8, 0u8)?
+    w.add_field("CODE", .Integer, 4u8, 0u8)?
+    w.add_field("AREA", .Double, 8u8, 0u8)?
+    w.add_field("BUDGET", .Currency, 8u8, 4u8)?
+    w.add_field("UPDATED", .DateTime, 8u8, 0u8)?
+
+    let dt1: DbfDateTime = DbfDateTime.from_civil(2026i32, 12u8, 31u8, 14u8, 30u8, 45u8, 123u16)
+    let dt2: DbfDateTime = DbfDateTime.from_civil(1970i32, 1u8, 1u8, 0u8, 0u8, 0u8, 0u16)
+    assert dt2.julian_day == 2440588i32 && dt2.millis == 0i32
+
+    let row0: Vec<DbfValue> = [
+        .Character("Sao Paulo"),
+        .Numeric(.Some(12325000.0)),
+        .Float(.Some(-3.25)),
+        .Logical(.Some(true)),
+        .Date(.Some(DbfDate { year: 1554u16, month: 1u8, day: 25u8 })),
+        .Integer(-42i32),
+        .Double(1521.115),
+        .Currency(987654321i64), // 98765.4321
+        .DateTime(dt1),
+    ]
+    w.write_record(row0.view_of())?
+
+    // Row 1: deleted record with None values
+    let row1: Vec<DbfValue> = [
+        .Character("Ghost Town"),
+        .Numeric(.None),
+        .Float(.None),
+        .Logical(.None),
+        .Date(.None),
+        .Integer(0i32),
+        .Double(0.0),
+        .Currency(-50000i64), // -5.0000
+        .DateTime(dt2),
+    ]
+    w.write_deleted_record(row1.view_of())?
+
+    // Row 2: active record with False logical
+    let row2: Vec<DbfValue> = [
+        .Character("Curitiba"),
+        .Numeric(.Some(1963726.0)),
+        .Float(.Some(16.75)),
+        .Logical(.Some(false)),
+        .Date(.Some(DbfDate { year: 1693u16, month: 3u8, day: 29u8 })),
+        .Integer(4106902i32),
+        .Double(434.892),
+        .Currency(0i64),
+        .DateTime(DbfDateTime.from_civil(2024i32, 2u8, 29u8, 23u8, 59u8, 59u8, 999u16)),
+    ]
+    w.write_record(row2.view_of())?
+
+    let bytes: Vec<u8> = w.finish()
+    let r: DbfReader = DbfReader.parse(bytes.view_of())?
+    assert r.record_count() == 3u64
+    assert r.header().version == DBF_VERSION_VFP
+    assert r.header().update_year == 2026u16 && r.header().update_month == 12u8 && r.header().update_day == 31u8
+    assert !r.is_deleted(bytes.view_of(), 0u64)?
+    assert r.is_deleted(bytes.view_of(), 1u64)?
+    assert !r.is_deleted(bytes.view_of(), 2u64)?
+
+    // Active-only filter returns 2 records
+    let active: Vec<DbfRecord> = r.read_all(bytes.view_of(), false)?
+    assert active.len() == 2u64
+    assert active[0u64].values[0u64] == .Character("Sao Paulo")
+    assert active[1u64].values[0u64] == .Character("Curitiba")
+
+    // Full read returns all 3 records with exact field fidelity
+    let all: Vec<DbfRecord> = r.read_all(bytes.view_of(), true)?
+    assert all.len() == 3u64
+    assert !all[0u64].deleted
+    assert all[0u64].values[1u64] == .Numeric(.Some(12325000.0))
+    assert all[0u64].values[2u64] == .Float(.Some(-3.25))
+    assert all[0u64].values[3u64] == .Logical(.Some(true))
+    assert all[0u64].values[4u64] == .Date(.Some(DbfDate { year: 1554u16, month: 1u8, day: 25u8 }))
+    assert all[0u64].values[5u64] == .Integer(-42i32)
+    assert all[0u64].values[6u64] == .Double(1521.115)
+    assert all[0u64].values[7u64] == .Currency(987654321i64)
+    assert currency_to_f64(987654321i64) == 98765.4321
+    assert all[0u64].values[8u64] == .DateTime(dt1)
+
+    let civil1: DbfCivilDateTime = dt1.to_civil()
+    assert civil1.year == 2026i32 && civil1.month == 12u8 && civil1.day == 31u8
+    assert civil1.hour == 14u8 && civil1.minute == 30u8 && civil1.second == 45u8 && civil1.millis == 123u16
+
+    // Row 1 deleted + None values
+    assert all[1u64].deleted
+    assert all[1u64].values[1u64] == .Numeric(.None)
+    assert all[1u64].values[2u64] == .Float(.None)
+    assert all[1u64].values[3u64] == .Logical(.None)
+    assert all[1u64].values[4u64] == .Date(.None)
+    assert all[1u64].values[7u64] == .Currency(-50000i64)
+
+    // Leap day DateTime round-trip
+    match all[2u64].values[8u64] {
+        .DateTime(dt3) => {
+            let c3: DbfCivilDateTime = dt3.to_civil()
+            assert c3.year == 2024i32 && c3.month == 2u8 && c3.day == 29u8
+            assert c3.hour == 23u8 && c3.minute == 59u8 && c3.second == 59u8 && c3.millis == 999u16
+        },
+        _ => assert false,
+    }
+
+    // Zero-copy single-field read & raw bytes
+    assert r.read_field(bytes.view_of(), 2u64, 5u64)? == .Integer(4106902i32)
+    let raw_city: [u8] = r.raw_field_bytes(bytes.view_of(), 0u64, 0u64)?
+    assert raw_city.len() == 20u64
+}
+
+test "dbf_dbase7_double_type_O_and_logical_variants" {
+    // Build a minimal DBF with 'O' (Double) and 'L' with 'y'/'n'
+    let w: DbfWriter = DbfWriter.new()
+    w.add_field("VAL", .Double, 8u8, 0u8)?
+    w.add_field("FLAG", .Logical, 1u8, 0u8)?
+    let r0: Vec<DbfValue> = [.Double(3.141592653589793), .Logical(.Some(true))]
+    w.write_record(r0.view_of())?
+    let bytes: Vec<u8> = w.finish()
+    // Patch field 0 type byte at offset 32 + 11 = 43 from 'B' (66) to 'O' (79)
+    bytes[43u64] = 79u8
+    // Patch logical cell byte to lowercase 'y' (121)
+    let hlen: u64 = std.bytes.load_u16_le(bytes.view_of(), 8u64).to_u64()
+    bytes[hlen + 1u64 + 8u64] = 121u8
+
+    let r: DbfReader = DbfReader.parse(bytes.view_of())?
+    assert r.fields()[0u64].field_type == .Double
+    assert r.read_field(bytes.view_of(), 0u64, 0u64)? == .Double(3.141592653589793)
+    assert r.read_field(bytes.view_of(), 0u64, 1u64)? == .Logical(.Some(true))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_parse_dbf_header(data: [u8]) -> u32 fails { ShapefileError } {
+    let hdr: DbfHeader = parse_dbf_header(data)?
+    hdr.num_records + hdr.header_len.to_u32() + hdr.record_len.to_u32()
+}
+
+test "dbf_header_zero_heap_allocs_budget_and_errors" {
+    let w: DbfWriter = DbfWriter.new()
+    w.add_field("ID", .Integer, 4u8, 0u8)?
+    let row: Vec<DbfValue> = [.Integer(7i32)]
+    w.write_record(row.view_of())?
+    let bytes: Vec<u8> = w.finish()
+    assert zero_alloc_parse_dbf_header(bytes.view_of())? == 1u32 + 65u32 + 5u32
+
+    // Truncated header
+    let got_eof: bool = try {
+        let _ = parse_dbf_header([3u8, 126u8, 1u8, 1u8])?
+        false
+    } catch {
+        ShapefileError.UnexpectedEof { .. } => true,
+        _ => ?,
+    }
+    assert got_eof
+
+    // Missing 0x0D terminator
+    let bad: Vec<u8> = bytes.clone()
+    bad[64u64] = 0x00u8
+    let got_hdr: bool = try {
+        let _ = DbfReader.parse(bad.view_of())?
+        false
+    } catch {
+        ShapefileError.InvalidDbfHeader => true,
+        _ => ?,
+    }
+    assert got_hdr
+
+    // Invalid field name (> 11 bytes)
+    let w2: DbfWriter = DbfWriter.new()
+    let got_name: bool = try {
+        w2.add_field("THIS_NAME_IS_TOO_LONG", .Character, 10u8, 0u8)?
+        false
+    } catch {
+        ShapefileError.InvalidDbfFieldName => true,
+        _ => ?,
+    }
+    assert got_name
+
+    // Numeric overflow stars "******" parse cleanly as .None; invalid Date/Logical reject cleanly
+    let w3: DbfWriter = DbfWriter.new()
+    w3.add_field("NUM", .Numeric, 6u8, 0u8)?
+    w3.add_field("DT", .Date, 8u8, 0u8)?
+    w3.add_field("LG", .Logical, 1u8, 0u8)?
+    let r3: Vec<DbfValue> = [.Numeric(.None), .Date(.Some(DbfDate { year: 2026u16, month: 5u8, day: 10u8 })), .Logical(.Some(false))]
+    w3.write_record(r3.view_of())?
+    let b3: Vec<u8> = w3.finish()
+    let h3: u64 = std.bytes.load_u16_le(b3.view_of(), 8u64).to_u64()
+    // Fill NUM with '*' (42)
+    let si: u64 = 0u64
+    while si < 6u64 { b3[h3 + 1u64 + si] = 42u8; si += 1u64 }
+    let dr3: DbfReader = DbfReader.parse(b3.view_of())?
+    assert dr3.read_field(b3.view_of(), 0u64, 0u64)? == .Numeric(.None)
+
+    // Corrupt date month to "99"
+    let b_bad_date: Vec<u8> = b3.clone()
+    b_bad_date[h3 + 1u64 + 6u64 + 4u64] = 57u8 // '9'
+    b_bad_date[h3 + 1u64 + 6u64 + 5u64] = 57u8 // '9'
+    let got_bad_date: bool = try {
+        let _ = dr3.read_field(b_bad_date.view_of(), 0u64, 1u64)?
+        false
+    } catch {
+        ShapefileError.InvalidDbfFieldValue => true,
+        _ => ?,
+    }
+    assert got_bad_date
+
+    // Corrupt logical to 'X'
+    let b_bad_log: Vec<u8> = b3.clone()
+    b_bad_log[h3 + 1u64 + 14u64] = 88u8
+    let got_bad_log: bool = try {
+        let _ = dr3.read_field(b_bad_log.view_of(), 0u64, 2u64)?
+        false
+    } catch {
+        ShapefileError.InvalidDbfFieldValue => true,
+        _ => ?,
+    }
+    assert got_bad_log
+}
