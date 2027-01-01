@@ -1,0 +1,27 @@
+# shapefile-dbf (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) ESRI Shapefile (.shp/.shx) all 14 ShapeTypes + dBASE III/IV/VFP (.dbf) 9 field types reader, writer & zero-alloc streaming parsers
+
+- Version: v0.1.0
+- Package name: shapefile_dbf
+- Install: `blood pkg add github:Blood-Libs/shapefile-dbf@v0.1.0 --name shapefile_dbf`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Geospatial & Geometry
+- Repository: https://github.com/Blood-Libs/shapefile-dbf
+- Docs: https://blood-libs.github.io/shapefile-dbf/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.024 ms vs Rust 0.045 ms (1.86x Rust/Blood)
+- WASM32: Blood 0.055 ms vs Rust 0.095 ms
+- Native ELF: Blood 159.4 KiB vs Rust 330.4 KiB (-52%)
+- Peak RSS: Blood 1932 KiB vs Rust 2140 KiB (-10%)
+
+## Modules (6 source files, 4712 LOC, 22 pub fn)
+- `bundle.blood` (140 LOC, 0 pub fn, 2 pub types)
+- `dbf.blood` (865 LOC, 2 pub fn, 18 pub types)
+- `error.blood` (50 LOC, 0 pub fn, 1 pub types)
+- `shp.blood` (1383 LOC, 4 pub fn, 4 pub types)
+- `shx.blood` (152 LOC, 1 pub fn, 2 pub types)
+- `types.blood` (902 LOC, 15 pub fn, 34 pub types)
